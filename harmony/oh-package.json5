@@ -1,0 +1,10 @@
+{
+  modelVersion: '6.0.2',
+  name: 'tsnet-ohos-workspace',
+  version: '0.1.0',
+  description: 'Embedded Tailscale (tsnet) HAR library and demo app for HarmonyOS NEXT',
+  dependencies: {},
+  devDependencies: {
+    '@ohos/hypium': '1.0.30',
+  },
+}

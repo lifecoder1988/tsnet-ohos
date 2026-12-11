@@ -1,0 +1,4 @@
+{
+  name: 'libtsnet_ohos_napi.so',
+  types: './index.d.ts',
+}

@@ -1,0 +1,11 @@
+{
+  name: 'entry',
+  version: '0.1.0',
+  description: 'Minimal HarmonyOS NEXT demo app for @tsnet/ohos',
+  main: '',
+  author: 'tsnet-ohos contributors',
+  license: 'MIT',
+  dependencies: {
+    '@tsnet/ohos': 'file:../library',
+  },
+}

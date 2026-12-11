@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: go/go.sum
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -v ./...
+      - name: Check Android/OHOS Go tag compilation (non-cgo packages)
+        run: |
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./ohoscompat ./engine
+          GOOS=android GOARCH=amd64 CGO_ENABLED=0 go build ./ohoscompat ./engine
