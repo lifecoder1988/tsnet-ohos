@@ -64,6 +64,7 @@ HarmonyOS NEXT 应用（ArkTS / Stage 模型，API 12+）
 | Subnet Router 内网网段与 Exit Node | ✅ 支持 | 在 `TsnetStartOptions` 中配置 `routeCidrs`、`exitNode`、`exitNodeAllowLanAccess` |
 | 交互式 OAuth 登录与 Peer Direct/DERP 实时流 | ✅ 支持 | 通过 `tsnet.onEvent()` 接收 `auth_url`、`peers_updated`、`health_changed` |
 | HUKS 硬件加密 `tailscaled.state` | ✅ 支持 | 传入 `HarmonyHuksKeyStore.deriveStateKeyBase64()` 到 `stateEncryptionKeyBase64` |
+| 混合后量子安全（抗“先窃听后解密”） | ⚠️ 部分支持 | 数据面 WireGuard 支持 `X25519 + ML-KEM-768`（需对端 `cap >= 152`），Go TLS 1.3 默认优先 `X25519MLKEM768`；节点静态身份与 `ts2021` 控制信道仍为经典曲线（见下方说明） |
 | `x86_64` OpenHarmony 模拟器 | ⚠️ 实验性 | `GOOS=android` amd64 TLS 槽位假设与 musl 存在差异，生产目标以真机 `arm64-v8a` 为准 |
 
 ---
@@ -224,6 +225,16 @@ func init() {
     ohoscompat.Init() // 幂等调用：加载 cacert.pem 并注册 netmon 兜底
 }
 ```
+
+---
+
+## 后量子安全说明
+
+`tsnet-ohos` 目前提供**混合后量子前向安全（抗“先截获、后解密” / Harvest Now, Decrypt Later）**，尚未达到“含后量子身份签名与全控制面后量子化”的全链路后量子合规标准。各通信层实际情况如下（基于当前锁定的 Go `1.27.4` + `tailscale.com v1.106.4`）：
+
+- **数据面（WireGuard 隧道）—— 混合后量子前向安全（有条件自动启用）**：内置 `tailscale.com v1.106.4`（`CurrentCapabilityVersion = 152`）及 `wireguard-go` 的混合后量子握手协议 `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s`（`X25519 + ML-KEM-768` 混合密钥协商，256-bit `ChaCha20-Poly1305` + `BLAKE2s`）。当通信对端同样支持 `cap >= 152` 且控制面未下发 `DisableHybridHandshakes` 时自动启用；对端为旧版节点时自动回退经典 `X25519`。节点的长期静态身份密钥仍为经典 Curve25519（未替换为 ML-DSA 等后量子签名）。
+- **控制面与中继（Control / DERP）—— 取决于通道与服务端**：Go `1.27.4` 的 `crypto/tls` 在 HTTPS / TLS 1.3 下默认优先协商 `X25519MLKEM768`（需服务端支持）；但 Tailscale `ts2021` Noise 控制协议本身仍使用经典 `Noise_IK_25519`。接入自建 Headscale 时，建议在前端反向代理开启支持 `X25519MLKEM768` 的 TLS 1.3。
+- **本地回环代理（`127.0.0.1`）**：仅限本机回环通信，不经外部网络传输；代理鉴权使用每次启动/恢复自动轮换的 **192-bit** 高熵随机对称密码。
 
 ---
 

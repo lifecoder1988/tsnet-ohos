@@ -64,6 +64,7 @@ HarmonyOS NEXT App (ArkTS / Stage Model, API 12+)
 | Subnet Router CIDRs & Exit Node | Supported | Configure `routeCidrs` and/or `exitNode` + `exitNodeAllowLanAccess` |
 | Interactive OAuth / Peer Direct-vs-DERP Events | Supported | Subscribe via `tsnet.onEvent()` (`auth_url`, `peers_updated`, `health_changed`) |
 | Hardware-Encrypted `tailscaled.state` | Supported | Pass `HarmonyHuksKeyStore.deriveStateKeyBase64()` into `stateEncryptionKeyBase64` |
+| Hybrid Post-Quantum Security (HNDL Defense) | Partial | Data-plane WireGuard supports `X25519 + ML-KEM-768` (when peer `cap >= 152`) and Go TLS 1.3 prefers `X25519MLKEM768`; static node identity & `ts2021` control remain classical (see below) |
 | `x86_64` OpenHarmony Emulator | Experimental | `GOOS=android` amd64 TLS slot assumptions differ from musl; verify on target emulator, `arm64-v8a` is primary |
 
 ---
@@ -227,6 +228,16 @@ func init() {
     ohoscompat.Init() // Safe to call multiple times: loads cacert.pem & registers netmon fallback
 }
 ```
+
+---
+
+## Post-Quantum Security
+
+`tsnet-ohos` provides **hybrid post-quantum forward secrecy (defense against Harvest Now, Decrypt Later)** rather than full end-to-end post-quantum authentication across every control plane layer. Based on the pinned Go `1.27.4` + `tailscale.com v1.106.4` stack:
+
+- **Data Plane (WireGuard Tunnel) — Conditional Hybrid PQ Forward Secrecy**: Bundles `tailscale.com v1.106.4` (`CurrentCapabilityVersion = 152`) and `wireguard-go` hybrid handshakes (`Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s`, combining `X25519 + ML-KEM-768` with 256-bit `ChaCha20-Poly1305` + `BLAKE2s`). Automatically negotiated whenever the peer also supports `cap >= 152` and `DisableHybridHandshakes` is not set; transparently falls back to classical `X25519` for older peers. Long-term static node identity keys remain classical Curve25519 (no PQ signature authentication yet).
+- **Control Plane & Relays (Control / DERP) — Transport-Dependent**: Go `1.27.4` `crypto/tls` defaults to preferring `X25519MLKEM768` for HTTPS / TLS 1.3 connections (when supported by the server), while Tailscale's `ts2021` Noise control transport itself still uses classical `Noise_IK_25519`. For self-hosted Headscale deployments, terminate TLS 1.3 with `X25519MLKEM768` enabled on the reverse proxy.
+- **Local Loopback Proxy (`127.0.0.1`)**: Localhost-only (never traverses external networks) and authenticated with per-launch/per-resume rotated **192-bit** high-entropy symmetric credentials.
 
 ---
 
