@@ -111,8 +111,12 @@ if (-not (Test-Path $BuiltNapiSo)) {
 }
 
 $DynInfo = (& $ReadElf -d $BuiltNapiSo) -join "`n"
-if ($DynInfo -notmatch 'NEEDED.*\[libtsnet_ohos\.so\]') {
-  Write-Error "libtsnet_ohos_napi.so must declare DT_NEEDED [libtsnet_ohos.so]. Got:`n$DynInfo"
+if ($DynInfo -notmatch 'NEEDED.*\[libace_napi\.z\.so\]') {
+  Write-Error "libtsnet_ohos_napi.so must declare DT_NEEDED [libace_napi.z.so]. Got:`n$DynInfo"
+  exit 1
+}
+if ($DynInfo -match 'NEEDED.*\[libtsnet_ohos\.so\]') {
+  Write-Error "libtsnet_ohos_napi.so must lazy-dlopen libtsnet_ohos.so (no eager DT_NEEDED). Got:`n$DynInfo"
   exit 1
 }
 if ($DynInfo -match 'libc\+\+_shared\.so') {
@@ -127,6 +131,15 @@ $NapiTls = & $ReadElf -r $BuiltNapiSo | Select-String -Pattern 'TLS_TPREL|TPOFF'
 if ($NapiTls) {
   Write-Error "libtsnet_ohos_napi.so contains musl-incompatible TLS relocations:`n$NapiTls"
   exit 1
+}
+
+$GoSo = Join-Path $HarmonyDir 'library\libs\arm64-v8a\libtsnet_ohos.so'
+$GoSyms = (& $ReadElf --dyn-syms $GoSo) -join "`n"
+foreach ($ExportSym in @('tsnet_start', 'tsnet_fetch', 'tsnet_open_forward', 'tsnet_close_forward', 'tsnet_set_event_callback', 'tsnet_free_string')) {
+  if ($GoSyms -notmatch "\b$ExportSym\b") {
+    Write-Error "libtsnet_ohos.so missing required exported C-ABI symbol $ExportSym"
+    exit 1
+  }
 }
 
 # Inspect Release HAR artifact to guarantee unmangled public API and clean ABI layout.
@@ -167,7 +180,7 @@ try {
     exit 1
   }
   $IndexText = Get-Content -Raw -Encoding UTF8 $IndexFile
-  foreach ($Sym in @('TsnetClient', 'HarmonyAppProxy', 'NativeTsnetBridge', 'TsnetError', 'TsnetErrorCode')) {
+  foreach ($Sym in @('TsnetClient', 'HarmonyAppProxy', 'HarmonyHuksKeyStore', 'NativeTsnetBridge', 'TsnetError', 'TsnetErrorCode')) {
     if ($IndexText -notmatch "\b$Sym\b") {
       Write-Error "Release HAR index is missing public symbol $Sym (obfuscation regression?)"
       exit 1

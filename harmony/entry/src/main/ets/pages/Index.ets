@@ -1,5 +1,10 @@
 import { http } from '@kit.NetworkKit';
-import { createInitialStatus, formatTsnetError, TsnetStatus } from '@tsnet/ohos';
+import {
+  createInitialStatus,
+  formatTsnetError,
+  HarmonyHuksKeyStore,
+  TsnetStatus,
+} from '@tsnet/ohos';
 import { DemoRuntime } from '../DemoRuntime';
 
 @Entry
@@ -44,15 +49,22 @@ struct Index {
     this.busy = true;
     this.errorText = '';
     const keyToUse = this.authKey.trim();
-    // Clear auth key from UI state immediately so it does not linger in memory.
     this.authKey = '';
     try {
+      let stateKeyB64 = '';
+      try {
+        stateKeyB64 = await HarmonyHuksKeyStore.deriveStateKeyBase64();
+      } catch {
+        // Fallback cleanly on environments where HUKS TEE is unavailable.
+        stateKeyB64 = '';
+      }
       await DemoRuntime.client().start({
         stateDir: DemoRuntime.stateDir(),
         hostname: this.hostname.trim().length > 0 ? this.hostname.trim() : 'ohos-tsnet-demo',
         authKey: keyToUse,
         controlUrl: this.controlUrl.trim(),
         ephemeral: true,
+        stateEncryptionKeyBase64: stateKeyB64,
         routeMode: 'tailnet_only',
       });
     } catch (e) {
@@ -92,7 +104,7 @@ struct Index {
     }
   }
 
-  private async probe(): Promise<void> {
+  private async probeViaProxy(): Promise<void> {
     if (this.probing) {
       return;
     }
@@ -101,7 +113,7 @@ struct Index {
       return;
     }
     this.probing = true;
-    this.probeOutput = 'Requesting...';
+    this.probeOutput = 'Requesting via HTTP proxy...';
     const client = http.createHttp();
     this.activeProbeReq = client;
     try {
@@ -114,9 +126,9 @@ struct Index {
         usingProxy: proxy !== null ? proxy : true,
       });
       const body = typeof resp.result === 'string' ? resp.result : '';
-      this.probeOutput = 'HTTP ' + String(resp.responseCode) + '\n' + body.substring(0, 400);
+      this.probeOutput = 'Proxy HTTP ' + String(resp.responseCode) + '\n' + body.substring(0, 400);
     } catch (e) {
-      this.probeOutput = 'Request failed: ' + formatTsnetError(e as Object);
+      this.probeOutput = 'Proxy request failed: ' + formatTsnetError(e as Object);
     } finally {
       if (this.activeProbeReq === client) {
         this.activeProbeReq = null;
@@ -124,6 +136,47 @@ struct Index {
       client.destroy();
       this.probing = false;
     }
+  }
+
+  private async probeDirectFetch(): Promise<void> {
+    if (this.probing) {
+      return;
+    }
+    const target = this.testUrl.trim();
+    if (target.length === 0) {
+      return;
+    }
+    this.probing = true;
+    this.probeOutput = 'Fetching directly over tsnet...';
+    try {
+      const resp = await DemoRuntime.client().fetch({
+        method: 'GET',
+        url: target,
+        timeoutMs: 15000,
+      });
+      this.probeOutput = 'Direct Fetch HTTP ' + String(resp.statusCode) + '\n' + resp.bodyText.substring(0, 400);
+    } catch (e) {
+      this.probeOutput = 'Direct fetch failed: ' + formatTsnetError(e as Object);
+    } finally {
+      this.probing = false;
+    }
+  }
+
+  private peerSummaryText(): string {
+    if (this.status.peers.length === 0) {
+      return '0 peers';
+    }
+    let online = 0;
+    let direct = 0;
+    for (let i = 0; i < this.status.peers.length; i++) {
+      if (this.status.peers[i].online) {
+        online += 1;
+      }
+      if (this.status.peers[i].direct) {
+        direct += 1;
+      }
+    }
+    return String(this.status.peers.length) + ' total (' + String(online) + ' online, ' + String(direct) + ' direct)';
   }
 
   build() {
@@ -145,6 +198,8 @@ struct Index {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.status.state === 'connected' ? '#137A3A' : '#1E2430')
           Text('Tailnet IP: ' + (this.status.tailnetIp.length > 0 ? this.status.tailnetIp : '—'))
+            .fontSize(13)
+          Text('Peers: ' + this.peerSummaryText())
             .fontSize(13)
           Text('HTTP Proxy: ' + (this.status.httpProxyAddr.length > 0 ? this.status.httpProxyAddr : '—'))
             .fontSize(13)
@@ -211,16 +266,25 @@ struct Index {
         .borderRadius(12)
 
         Column({ space: 10 }) {
-          Text('HTTP Test via Embedded Proxy')
+          Text('Tailnet HTTP Test (Proxy & Direct Fetch)')
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
             .width('100%')
           TextInput({ text: this.testUrl, placeholder: 'https://your-node.tailnet.ts.net/' })
             .onChange((v: string) => { this.testUrl = v; })
-          Button(this.probing ? 'Requesting...' : 'Send HTTP GET')
-            .width('100%')
-            .enabled(this.status.state === 'connected' && !this.probing)
-            .onClick(() => { this.probe(); })
+          Row({ space: 10 }) {
+            Button(this.probing ? 'Working...' : 'Direct tsnet.fetch')
+              .layoutWeight(1)
+              .enabled(this.status.state === 'connected' && !this.probing)
+              .onClick(() => { this.probeDirectFetch(); })
+            Button('Via HTTP Proxy')
+              .layoutWeight(1)
+              .backgroundColor('#E5E8F0')
+              .fontColor('#1E2430')
+              .enabled(this.status.state === 'connected' && !this.probing)
+              .onClick(() => { this.probeViaProxy(); })
+          }
+          .width('100%')
           if (this.probeOutput.length > 0) {
             Text(this.probeOutput)
               .fontSize(12)

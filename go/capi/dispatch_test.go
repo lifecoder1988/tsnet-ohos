@@ -168,3 +168,60 @@ func TestRecoverDispatchPreventsPanicCrash(t *testing.T) {
 		t.Fatalf("secret leaked in panic envelope: %q", env.Error)
 	}
 }
+
+func TestControllerEventSinkAndForwardLifecycle(t *testing.T) {
+	t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
+	t.Setenv("HOME", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", os.Getenv("XDG_CONFIG_HOME"))
+	t.Setenv("XDG_CACHE_HOME", os.Getenv("XDG_CACHE_HOME"))
+
+	var mu sync.Mutex
+	var rawEvents []string
+
+	ctrl := newController(func() {}, nil)
+	ctrl.defaultNodeFactory = func(engine.NodeOptions) (engine.Node, error) {
+		return &capiFakeNode{}, nil
+	}
+	ctrl.SetEventSink(func(evJSON string) {
+		mu.Lock()
+		rawEvents = append(rawEvents, evJSON)
+		mu.Unlock()
+	})
+
+	dir := t.TempDir()
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"stateDir": dir,
+		"hostname": "capi-v05",
+	})
+	startEnv := decodeEnv(t, ctrl.Start(string(cfgBytes)))
+	if !startEnv.OK {
+		t.Fatalf("Start failed: %+v", startEnv)
+	}
+	defer ctrl.Stop()
+
+	// Open and close a local TCP port forward via CAPI dispatcher.
+	openEnv := decodeEnv(t, ctrl.OpenForward("db.capi.ts.net:5432"))
+	if !openEnv.OK {
+		t.Fatalf("OpenForward failed: %+v", openEnv)
+	}
+	var fwd engine.ForwardInfo
+	if err := json.Unmarshal(openEnv.Data, &fwd); err != nil {
+		t.Fatal(err)
+	}
+	if fwd.ID == "" || fwd.LocalPort <= 0 {
+		t.Fatalf("unexpected ForwardInfo: %+v", fwd)
+	}
+
+	closeEnv := decodeEnv(t, ctrl.CloseForward(fwd.ID))
+	if !closeEnv.OK {
+		t.Fatalf("CloseForward failed: %+v", closeEnv)
+	}
+
+	// Verify state_changed events were emitted through SetEventSink.
+	mu.Lock()
+	eventCount := len(rawEvents)
+	mu.Unlock()
+	if eventCount == 0 {
+		t.Fatalf("expected push events via SetEventSink, got 0")
+	}
+}

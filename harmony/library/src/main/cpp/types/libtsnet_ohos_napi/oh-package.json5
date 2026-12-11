@@ -1,6 +1,6 @@
 {
   name: 'libtsnet_ohos_napi.so',
-  version: '0.2.0',
-  description: 'Pure C11 HarmonyOS N-API bridge for libtsnet_ohos.so',
+  version: '0.5.0',
+  description: 'Pure C11 HarmonyOS N-API bridge with lazy dlopen and TSFN push event stream for libtsnet_ohos.so',
   types: './index.d.ts',
 }

@@ -1,11 +1,20 @@
 # Changelog
 
+## 0.5.0
+
+- **Zero-Cold-Start Lazy `dlopen`**: `libtsnet_ohos_napi.so` no longer links `libtsnet_ohos.so` via `DT_NEEDED`; the 17 MB Go runtime is lazily `dlopen()`-ed on a background worker thread on first `start()`, keeping HarmonyOS app cold-start overhead near zero.
+- **Real-Time Push Event Stream (`WatchIPNBus` -> N-API TSFN)**: Added `TsnetClient.onEvent()` delivering live `state_changed`, `auth_url` (unlocking interactive OAuth/QR login), `peers_updated` (Direct vs DERP diagnostics), and `health_changed` events without polling.
+- **Non-Invasive Data Plane (`fetch` & `openForward`)**:
+  - `TsnetClient.fetch()` executes HTTP/HTTPS requests directly over `tsnet` with zero global `setAppHttpProxy` pollution and zero `407` callback boilerplate.
+  - `TsnetClient.openForward("host:port")` maps any Tailnet TCP endpoint onto `127.0.0.1:<port>` for seamless compatibility with HarmonyOS `TCPSocket`, SSH, DB drivers, gRPC, and 3rd-party C++/Rust SDKs.
+- **Hardware-Backed HUKS Encrypted `StateStore` & Credential Isolation**:
+  - Added `HarmonyHuksKeyStore.deriveStateKeyBase64()` (non-exportable TEE HMAC-SHA256 master key) paired with Go `EncryptedFileStore` (AES-256-GCM + atomic writes + legacy plaintext migration).
+  - Stripped `proxyPassword` from broadcasted `TsnetStatus` objects and added proxy auth-failure throttling.
+- **Exit Node Support**: Added `exitNode` and `exitNodeAllowLanAccess` options wired to `LocalClient.EditPrefs`.
+
 ## 0.2.0
 
-- Rewrote HarmonyOS N-API bridge in pure C11 (`tsnet_napi.c`), removing `libc++_shared.so` (1.2 MB), eliminating leaked `_Unwind_*` symbols and host `DT_RUNPATH`, and moving blocking Go calls off HarmonyOS's shared 4-thread libuv pool onto bounded detached worker threads with `napi_threadsafe_function`.
-- Enabled Tailscale `ts_omit_*` build tags (including `ts_omit_logtail` to prevent telemetry uploads and strip desktop/server bloat) plus linker version script exporting only `tsnet_*`.
-- Hardened Go engine and CAPI lifecycle: panic recovery at all C-ABI and goroutine boundaries, serialized generation-aware start/stop/clearState, single-flight start isolation, `paused` state with proxy teardown and credential/realm rotation on resume, online `netmon.InjectEvent()` on Wi-Fi/5G handoff, post-DNS loopback/SSRF blocking, RFC 9110 hop-by-hop stripping, and connection tracking/limits.
-- Hardened ArkTS SDK: fixed Release HAR obfuscation and ABI packaging, added `HarmonyAppProxy.handleArkWebHttpAuth()` (per-launch random realm defense against 401 spoofing) and `isBlockedLoopbackUrl()`, added `netConnectionPropertiesChange` observation, added `TsnetErrorCode` taxonomy, lowered `compatibleSdkVersion` to `5.0.0(12)`, and added `THIRD_PARTY_LICENSES.md`.
+- Pure C11 N-API rewrite (removed `libc++_shared.so`, `_Unwind_*` leaks, and host `DT_RUNPATH`), `ts_omit_*` trimming, generation-serialized CAPI, `paused` state with credential/realm rotation, `netmon.InjectEvent()` roaming, ArkWeb safe auth helper, and Release HAR/ELF verification gates.
 
 ## 0.1.0
 

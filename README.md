@@ -43,9 +43,10 @@ HarmonyOS NEXT App (ArkTS / Stage Model, API 12+)
 ### Key Features
 
 - **Zero System VPN Permission**: Only requires `ohos.permission.INTERNET` and `ohos.permission.GET_NETWORK_INFO` (declared in `@tsnet/ohos` HAR). Coexists seamlessly with system VPNs.
-- **Lean & Hardened Native Binaries**: Pure C11 N-API bridge (no `libc++_shared.so`, no leaked `_Unwind_*` or host `DT_RUNPATH`), `ts_omit_logtail` + desktop/server feature stripping (no telemetry to `log.tailscale.com`), Full RELRO/NX/stack-protector, and mobile `GOMEMLIMIT`/`GOGC` tuning.
-- **Defense-in-Depth Local Proxy**: Loopback-only `127.0.0.1:0`, 192-bit random password & random HTTP `realm` rotated on resume, constant-time auth comparison, post-DNS loopback/SSRF dial blocking, RFC 9110 hop-by-hop stripping, and bounded concurrent tunnels with graceful shutdown.
-- **Deterministic Split Routing**: `tailnet_only` (routes `*.ts.net`, active MagicDNS suffix, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `routeCidrs`, `routeSuffixes`, longest-suffix `routeOverrides`) or `all_traffic`.
+- **Zero Cold-Start Overhead & Hardened Native Binaries**: Pure C11 N-API bridge (no `libc++_shared.so`, no leaked `_Unwind_*` or host `DT_RUNPATH`) lazily `dlopen()`s the 17 MB Go core on a background worker thread on first `start()`. Includes `ts_omit_logtail` + desktop/server stripping, Full RELRO/NX/stack-protector, and mobile `GOMEMLIMIT`/`GOGC` tuning.
+- **Non-Invasive Data Plane + Real-Time Push Events**: Direct `tsnet.fetch()` (zero global proxy pollution / zero 407 boilerplate), `tsnet.openForward("host:port")` (local TCP mapping for `TCPSocket`, SSH, DBs, gRPC, and 3rd-party C++/Rust SDKs), and `tsnet.onEvent()` (real-time `WatchIPNBus` -> N-API TSFN push stream for `auth_url`, `peers_updated` Direct/DERP status, and `health_changed`).
+- **Hardware-Backed HUKS Encryption & Defense-in-Depth**: `HarmonyHuksKeyStore.deriveStateKeyBase64()` pairs with Go's AES-256-GCM `EncryptedFileStore` so `tailscaled.state` is unreadable off-device; `proxyPassword` is stripped from public `TsnetStatus` broadcasts; per-launch 192-bit credentials & random HTTP `realm` rotate on resume; post-DNS loopback/SSRF blocking and auth-failure throttling protect the local proxy.
+- **Deterministic Split Routing & Exit Nodes**: `tailnet_only` (`*.ts.net`, active MagicDNS suffix, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `routeCidrs`, `routeSuffixes`, longest-suffix `routeOverrides`), `all_traffic`, and optional `exitNode` / `exitNodeAllowLanAccess`.
 - **Headscale & Custom CA Ready**: `controlUrl` (HTTPS enforced by default) + `customRootCaPem` + `authUrl` surfacing for interactive login flows.
 
 ---
@@ -54,13 +55,15 @@ HarmonyOS NEXT App (ArkTS / Stage Model, API 12+)
 
 | Protocol / Capability | Status | Notes |
 | --- | --- | --- |
+| Direct `tsnet.fetch()` (HTTP/HTTPS/HTTP2) | Supported | Zero global proxy pollution, zero 407 auth boilerplate |
+| `tsnet.openForward("host:port")` (TCP / SSH / DB / gRPC / Native SDK) | Supported | Dedicated `127.0.0.1:<port>` loopback forwarder; works with `TCPSocket` & any TCP client |
 | `@kit.NetworkKit` (`http.createHttp`) | Supported | Pass `usingProxy: proxy.toHttpProxy() ?? true` |
 | `@kit.ArkWeb` (`Web` HTTPS/H5) | Supported | Use `proxy.handleArkWebHttpAuth()` + `isBlockedLoopbackUrl()` |
-| `wss://` WebSocket over CONNECT | Partial | Requires client proxy-auth support |
-| `ws://` plain WebSocket / UDP / QUIC / HTTP3 | Unsupported | HTTP/SOCKS5 proxies are TCP CONNECT only (no SOCKS5 UDP ASSOCIATE yet) |
-| Native `TCPSocket` / `UDPSocket` / C++ SDKs | Manual | Not affected by `setAppHttpProxy`; must connect via the local SOCKS5/HTTP CONNECT endpoint |
-| Subnet Router CIDRs | Supported | Configure `routeCidrs` in `TsnetStartOptions` |
-| Exit Node (`all_traffic`) | Not yet | `all_traffic` dials through `tsnet` without configuring an Exit Node |
+| `wss://` WebSocket over CONNECT | Partial | Requires client proxy-auth support (or route via `openForward`) |
+| `ws://` plain WebSocket / UDP / QUIC / HTTP3 | Unsupported | TCP only (no SOCKS5 UDP ASSOCIATE yet) |
+| Subnet Router CIDRs & Exit Node | Supported | Configure `routeCidrs` and/or `exitNode` + `exitNodeAllowLanAccess` |
+| Interactive OAuth / Peer Direct-vs-DERP Events | Supported | Subscribe via `tsnet.onEvent()` (`auth_url`, `peers_updated`, `health_changed`) |
+| Hardware-Encrypted `tailscaled.state` | Supported | Pass `HarmonyHuksKeyStore.deriveStateKeyBase64()` into `stateEncryptionKeyBase64` |
 | `x86_64` OpenHarmony Emulator | Experimental | `GOOS=android` amd64 TLS slot assumptions differ from musl; verify on target emulator, `arm64-v8a` is primary |
 
 ---
@@ -142,7 +145,35 @@ export async function startTailnet(context: common.UIAbilityContext): Promise<vo
 }
 ```
 
-### 3. Using with `http.createHttp()` and `ArkWeb` (Secure Auth Pattern)
+### 3. Direct Data Plane (`fetch` & `openForward`), HUKS Encryption & Push Events
+
+```ts
+import { HarmonyHuksKeyStore } from '@tsnet/ohos';
+
+// 1. Hardware-backed AES-256-GCM encryption for tailscaled.state (TEE-bound)
+const stateKey = await HarmonyHuksKeyStore.deriveStateKeyBase64();
+await tsnet.start({
+  stateDir: appCtx.filesDir + '/tsnet',
+  hostname: 'my-harmony-app',
+  stateEncryptionKeyBase64: stateKey,
+});
+
+// 2. Real-time push events (interactive OAuth URL, Direct vs DERP peer diagnostics)
+tsnet.onEvent((ev) => {
+  if (ev.type === 'auth_url') console.info('Open login URL:', ev.authUrl);
+  if (ev.type === 'peers_updated') console.info('Online peers:', ev.peers.length);
+});
+
+// 3. Direct HTTP/HTTPS without touching global setAppHttpProxy
+const res = await tsnet.fetch({ url: 'https://api.tailnet.ts.net/v1/health' });
+
+// 4. Local TCP port forwarding for TCPSocket, SSH, PostgreSQL/Redis, gRPC, or C++ SDKs
+const fwd = await tsnet.openForward('postgres.tailnet.ts.net:5432');
+// Connect any TCP client to fwd.localHost : fwd.localPort
+await fwd.close();
+```
+
+### 4. Using with `http.createHttp()` and `ArkWeb` (Secure Auth Pattern)
 
 - **`@kit.NetworkKit` (`http.createHttp`)**: Pass `usingProxy: proxy.toHttpProxy() ?? true` so disconnected requests fall back to the OS proxy rather than disabling it.
 - **`@kit.ArkWeb` (`Web`)**: Always use `proxy.handleArkWebHttpAuth(...)` (which enforces **both** `host` **and** the per-launch random `realm`) and block web content from loading loopback URLs via `onLoadIntercept`:

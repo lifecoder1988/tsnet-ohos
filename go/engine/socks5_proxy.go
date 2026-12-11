@@ -174,6 +174,7 @@ func (e *Engine) socks5Handshake(conn net.Conn) error {
 	userOK := subtle.ConstantTimeCompare(userBuf, []byte(expectedUser)) == 1
 	passOK := subtle.ConstantTimeCompare(passBuf, []byte(expectedPass)) == 1
 	if !userOK || !passOK {
+		e.authFailPenalty()
 		_, _ = conn.Write([]byte{socks5UserPassVersion, 0x01})
 		return errors.New("socks5 authentication failed")
 	}

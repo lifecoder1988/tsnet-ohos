@@ -3,6 +3,7 @@
 
 export type TsnetState = 'stopped' | 'connecting' | 'connected' | 'paused' | 'error';
 export type TsnetRouteMode = 'tailnet_only' | 'all_traffic';
+export type TsnetEventType = 'state_changed' | 'auth_url' | 'peers_updated' | 'health_changed';
 
 export enum TsnetErrorCode {
   INVALID_ARGUMENT = 'INVALID_ARGUMENT',
@@ -21,6 +22,9 @@ export interface TsnetStartOptions {
   authKey?: string;
   controlUrl?: string;
   ephemeral?: boolean;
+  exitNode?: string;
+  exitNodeAllowLanAccess?: boolean;
+  stateEncryptionKeyBase64?: string;
   routeMode?: TsnetRouteMode;
   routeSuffixes?: string[];
   routeCidrs?: string[];
@@ -33,6 +37,34 @@ export interface TsnetStartOptions {
   allowInsecureControlUrl?: boolean;
 }
 
+export interface TsnetPeer {
+  id: string;
+  hostname: string;
+  dnsName: string;
+  tailnetIps: string[];
+  online: boolean;
+  direct: boolean;
+  relay: string;
+  exitNode: boolean;
+}
+
+export interface TsnetForwardInfo {
+  id: string;
+  targetAddr: string;
+  localAddr: string;
+  localHost: string;
+  localPort: number;
+}
+
+export interface TsnetForwardHandle extends TsnetForwardInfo {
+  close: () => Promise<void>;
+}
+
+/**
+ * Public status snapshot broadcasted to UI listeners.
+ * Intentionally omits proxyPassword so accidental logging or APM telemetry
+ * of status objects can never leak loopback proxy credentials.
+ */
 export interface TsnetStatus {
   state: TsnetState;
   hostname: string;
@@ -40,6 +72,9 @@ export interface TsnetStatus {
   tailnetIps: string[];
   magicDnsSuffix: string;
   authUrl: string;
+  peers: TsnetPeer[];
+  health: string[];
+  forwards: TsnetForwardInfo[];
   httpProxyAddr: string;
   httpProxyHost: string;
   httpProxyPort: number;
@@ -47,10 +82,43 @@ export interface TsnetStatus {
   socks5ProxyHost: string;
   socks5ProxyPort: number;
   proxyUsername: string;
-  proxyPassword: string;
   proxyRealm: string;
   lastError: string;
   running: boolean;
+}
+
+export interface ParsedStatusResult {
+  status: TsnetStatus;
+  proxyPassword: string;
+}
+
+export interface TsnetEvent {
+  type: TsnetEventType;
+  timestampMs: number;
+  status: TsnetStatus | null;
+  authUrl: string;
+  peers: TsnetPeer[];
+  health: string[];
+}
+
+export interface TsnetFetchRequest {
+  method?: string;
+  url: string;
+  headers?: Record<string, string>;
+  bodyBase64?: string;
+  bodyText?: string;
+  timeoutMs?: number;
+  maxBodyBytes?: number;
+}
+
+export interface TsnetFetchResponse {
+  statusCode: number;
+  status: string;
+  finalUrl: string;
+  headers: Record<string, string>;
+  bodyBase64: string;
+  bodyText: string;
+  truncated: boolean;
 }
 
 export interface ProxyEndpoint {
@@ -72,13 +140,36 @@ export interface TsnetNativeBridge {
   notifyNetworkChange(): Promise<string>;
   pause(): Promise<string>;
   resume(): Promise<string>;
+  fetch(requestJson: string): Promise<string>;
+  openForward(targetAddr: string): Promise<string>;
+  closeForward(forwardId: string): Promise<string>;
   clearState(stateDir?: string): Promise<string>;
   stop(): Promise<string>;
+  setEventCallback?(callback: ((eventJson: string) => void) | null): void;
 }
 
 export interface TsnetProxyApplier {
   applyProxy(endpoint: ProxyEndpoint): void;
   clearProxy(): void;
+}
+
+interface RawPeer {
+  id?: string;
+  hostname?: string;
+  dnsName?: string;
+  tailnetIps?: string[];
+  online?: boolean;
+  direct?: boolean;
+  relay?: string;
+  exitNode?: boolean;
+}
+
+interface RawForward {
+  id?: string;
+  targetAddr?: string;
+  localAddr?: string;
+  localHost?: string;
+  localPort?: number;
 }
 
 interface RawStatusData {
@@ -88,6 +179,9 @@ interface RawStatusData {
   tailnetIps?: string[];
   magicDnsSuffix?: string;
   authUrl?: string;
+  peers?: RawPeer[];
+  health?: string[];
+  forwards?: RawForward[];
   httpProxyAddr?: string;
   socks5ProxyAddr?: string;
   proxyUsername?: string;
@@ -96,10 +190,29 @@ interface RawStatusData {
   lastError?: string;
 }
 
-interface RawEnvelope {
+interface RawFetchData {
+  statusCode?: number;
+  status?: string;
+  finalUrl?: string;
+  headers?: Record<string, string>;
+  bodyBase64?: string;
+  bodyText?: string;
+  truncated?: boolean;
+}
+
+interface RawEventData {
+  type?: string;
+  timestampMs?: number;
+  status?: RawStatusData;
+  authUrl?: string;
+  peers?: RawPeer[];
+  health?: string[];
+}
+
+interface RawEnvelope<T> {
   ok?: boolean;
   code?: string;
-  data?: RawStatusData;
+  data?: T;
   error?: string;
 }
 
@@ -154,6 +267,9 @@ export function createInitialStatus(): TsnetStatus {
     tailnetIps: [],
     magicDnsSuffix: '',
     authUrl: '',
+    peers: [],
+    health: [],
+    forwards: [],
     httpProxyAddr: '',
     httpProxyHost: '',
     httpProxyPort: 0,
@@ -161,17 +277,57 @@ export function createInitialStatus(): TsnetStatus {
     socks5ProxyHost: '',
     socks5ProxyPort: 0,
     proxyUsername: '',
-    proxyPassword: '',
     proxyRealm: '',
     lastError: '',
     running: false,
   };
 }
 
+function clonePeers(src: TsnetPeer[]): TsnetPeer[] {
+  const out: TsnetPeer[] = [];
+  for (let i = 0; i < src.length; i++) {
+    const p = src[i];
+    const ips: string[] = [];
+    for (let j = 0; j < p.tailnetIps.length; j++) {
+      ips.push(p.tailnetIps[j]);
+    }
+    out.push({
+      id: p.id,
+      hostname: p.hostname,
+      dnsName: p.dnsName,
+      tailnetIps: ips,
+      online: p.online,
+      direct: p.direct,
+      relay: p.relay,
+      exitNode: p.exitNode,
+    });
+  }
+  return out;
+}
+
+function cloneForwards(src: TsnetForwardInfo[]): TsnetForwardInfo[] {
+  const out: TsnetForwardInfo[] = [];
+  for (let i = 0; i < src.length; i++) {
+    const f = src[i];
+    out.push({
+      id: f.id,
+      targetAddr: f.targetAddr,
+      localAddr: f.localAddr,
+      localHost: f.localHost,
+      localPort: f.localPort,
+    });
+  }
+  return out;
+}
+
 export function cloneStatus(src: TsnetStatus): TsnetStatus {
   const ips: string[] = [];
   for (let i = 0; i < src.tailnetIps.length; i++) {
     ips.push(src.tailnetIps[i]);
+  }
+  const health: string[] = [];
+  for (let i = 0; i < src.health.length; i++) {
+    health.push(src.health[i]);
   }
   return {
     state: src.state,
@@ -180,6 +336,9 @@ export function cloneStatus(src: TsnetStatus): TsnetStatus {
     tailnetIps: ips,
     magicDnsSuffix: src.magicDnsSuffix,
     authUrl: src.authUrl,
+    peers: clonePeers(src.peers),
+    health: health,
+    forwards: cloneForwards(src.forwards),
     httpProxyAddr: src.httpProxyAddr,
     httpProxyHost: src.httpProxyHost,
     httpProxyPort: src.httpProxyPort,
@@ -187,7 +346,6 @@ export function cloneStatus(src: TsnetStatus): TsnetStatus {
     socks5ProxyHost: src.socks5ProxyHost,
     socks5ProxyPort: src.socks5ProxyPort,
     proxyUsername: src.proxyUsername,
-    proxyPassword: src.proxyPassword,
     proxyRealm: src.proxyRealm,
     lastError: src.lastError,
     running: src.running,
@@ -263,6 +421,132 @@ function normalizeErrorCode(raw: string | undefined): TsnetErrorCode {
   }
 }
 
+function parsePeersArray(raw: RawPeer[] | undefined): TsnetPeer[] {
+  const out: TsnetPeer[] = [];
+  if (!Array.isArray(raw)) {
+    return out;
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const p = raw[i];
+    if (!p) {
+      continue;
+    }
+    const ips: string[] = [];
+    if (Array.isArray(p.tailnetIps)) {
+      for (let j = 0; j < p.tailnetIps.length; j++) {
+        if (typeof p.tailnetIps[j] === 'string') {
+          ips.push(p.tailnetIps[j]);
+        }
+      }
+    }
+    out.push({
+      id: typeof p.id === 'string' ? p.id : '',
+      hostname: typeof p.hostname === 'string' ? p.hostname : '',
+      dnsName: typeof p.dnsName === 'string' ? p.dnsName : '',
+      tailnetIps: ips,
+      online: p.online === true,
+      direct: p.direct === true,
+      relay: typeof p.relay === 'string' ? p.relay : '',
+      exitNode: p.exitNode === true,
+    });
+  }
+  return out;
+}
+
+function parseStringArray(raw: string[] | undefined): string[] {
+  const out: string[] = [];
+  if (!Array.isArray(raw)) {
+    return out;
+  }
+  for (let i = 0; i < raw.length; i++) {
+    if (typeof raw[i] === 'string') {
+      out.push(raw[i]);
+    }
+  }
+  return out;
+}
+
+function parseForwardItem(raw: RawForward | undefined): TsnetForwardInfo {
+  const localAddr = raw && typeof raw.localAddr === 'string' ? raw.localAddr : '';
+  const hp = parseHostPort(localAddr);
+  return {
+    id: raw && typeof raw.id === 'string' ? raw.id : '',
+    targetAddr: raw && typeof raw.targetAddr === 'string' ? raw.targetAddr : '',
+    localAddr: localAddr,
+    localHost: raw && typeof raw.localHost === 'string' && raw.localHost.length > 0 ? raw.localHost : hp.host,
+    localPort: raw && typeof raw.localPort === 'number' && raw.localPort > 0 ? raw.localPort : hp.port,
+  };
+}
+
+function parseForwardsArray(raw: RawForward[] | undefined): TsnetForwardInfo[] {
+  const out: TsnetForwardInfo[] = [];
+  if (!Array.isArray(raw)) {
+    return out;
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const f = parseForwardItem(raw[i]);
+    if (f.id.length > 0 && f.localPort > 0) {
+      out.push(f);
+    }
+  }
+  return out;
+}
+
+function parseRawStatusData(data: RawStatusData | undefined): ParsedStatusResult {
+  if (!data) {
+    return { status: createInitialStatus(), proxyPassword: '' };
+  }
+  const state = normalizeState(data.state);
+  const httpAddr = typeof data.httpProxyAddr === 'string' ? data.httpProxyAddr : '';
+  const httpHp = parseHostPort(httpAddr);
+  const socksAddr = typeof data.socks5ProxyAddr === 'string' ? data.socks5ProxyAddr : '';
+  const socksHp = parseHostPort(socksAddr);
+
+  const status: TsnetStatus = {
+    state: state,
+    hostname: typeof data.hostname === 'string' ? data.hostname : '',
+    tailnetIp: typeof data.tailnetIp === 'string' ? data.tailnetIp : '',
+    tailnetIps: parseStringArray(data.tailnetIps),
+    magicDnsSuffix: typeof data.magicDnsSuffix === 'string' ? data.magicDnsSuffix : '',
+    authUrl: typeof data.authUrl === 'string' ? data.authUrl : '',
+    peers: parsePeersArray(data.peers),
+    health: parseStringArray(data.health),
+    forwards: parseForwardsArray(data.forwards),
+    httpProxyAddr: httpAddr,
+    httpProxyHost: httpHp.host,
+    httpProxyPort: httpHp.port,
+    socks5ProxyAddr: socksAddr,
+    socks5ProxyHost: socksHp.host,
+    socks5ProxyPort: socksHp.port,
+    proxyUsername: typeof data.proxyUsername === 'string' ? data.proxyUsername : '',
+    proxyRealm: typeof data.proxyRealm === 'string' ? data.proxyRealm : '',
+    lastError: typeof data.lastError === 'string' ? data.lastError : '',
+    running: state === 'connected' || state === 'connecting' || httpHp.port > 0,
+  };
+  const password = typeof data.proxyPassword === 'string' ? data.proxyPassword : '';
+  return { status: status, proxyPassword: password };
+}
+
+function unwrapEnvelope<T>(rawJson: string): T | undefined {
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(rawJson) as Object;
+  } catch {
+    throw new TsnetError('Invalid JSON envelope returned by native tsnet core', TsnetErrorCode.INVALID_ENVELOPE);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new TsnetError('Native tsnet core returned non-object envelope', TsnetErrorCode.INVALID_ENVELOPE);
+  }
+  const env = parsed as RawEnvelope<T>;
+  if (env.ok !== true) {
+    const msg = typeof env.error === 'string' && env.error.length > 0
+      ? env.error
+      : 'Native tsnet operation failed';
+    throw new TsnetError(msg, normalizeErrorCode(env.code));
+  }
+  return env.data;
+}
+
 export function buildStartConfigJson(opts: TsnetStartOptions): string {
   const stateDir = opts.stateDir ? opts.stateDir.trim() : '';
   if (stateDir.length === 0) {
@@ -281,6 +565,15 @@ export function buildStartConfigJson(opts: TsnetStartOptions): string {
   }
   if (opts.ephemeral === true) {
     payload['ephemeral'] = true;
+  }
+  if (opts.exitNode && opts.exitNode.trim().length > 0) {
+    payload['exitNode'] = opts.exitNode.trim();
+  }
+  if (opts.exitNodeAllowLanAccess === true) {
+    payload['exitNodeAllowLanAccess'] = true;
+  }
+  if (opts.stateEncryptionKeyBase64 && opts.stateEncryptionKeyBase64.trim().length > 0) {
+    payload['stateEncryptionKeyBase64'] = opts.stateEncryptionKeyBase64.trim();
   }
   if (opts.routeMode) {
     payload['routeMode'] = opts.routeMode;
@@ -315,57 +608,96 @@ export function buildStartConfigJson(opts: TsnetStartOptions): string {
   return JSON.stringify(payload);
 }
 
+export function buildFetchRequestJson(req: TsnetFetchRequest): string {
+  const url = req.url ? req.url.trim() : '';
+  if (url.length === 0) {
+    throw new TsnetError('fetch url is required', TsnetErrorCode.INVALID_ARGUMENT);
+  }
+  const payload: Record<string, Object> = {};
+  payload['url'] = url;
+  if (req.method && req.method.trim().length > 0) {
+    payload['method'] = req.method.trim().toUpperCase();
+  }
+  if (req.headers && Object.keys(req.headers).length > 0) {
+    payload['headers'] = req.headers;
+  }
+  if (req.bodyBase64 && req.bodyBase64.length > 0) {
+    payload['bodyBase64'] = req.bodyBase64;
+  } else if (req.bodyText && req.bodyText.length > 0) {
+    payload['bodyText'] = req.bodyText;
+  }
+  if (req.timeoutMs !== undefined && req.timeoutMs > 0) {
+    payload['timeoutMs'] = req.timeoutMs;
+  }
+  if (req.maxBodyBytes !== undefined && req.maxBodyBytes > 0) {
+    payload['maxBodyBytes'] = req.maxBodyBytes;
+  }
+  return JSON.stringify(payload);
+}
+
+export function parseStatusEnvelopeWithSecrets(rawJson: string): ParsedStatusResult {
+  const data = unwrapEnvelope<RawStatusData>(rawJson);
+  return parseRawStatusData(data);
+}
+
 export function parseStatusEnvelope(rawJson: string): TsnetStatus {
-  let parsed: Object;
-  try {
-    parsed = JSON.parse(rawJson) as Object;
-  } catch {
-    throw new TsnetError('Invalid JSON envelope returned by native tsnet core', TsnetErrorCode.INVALID_ENVELOPE);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new TsnetError('Native tsnet core returned non-object envelope', TsnetErrorCode.INVALID_ENVELOPE);
-  }
-  const env = parsed as RawEnvelope;
-  if (env.ok !== true) {
-    const msg = typeof env.error === 'string' && env.error.length > 0
-      ? env.error
-      : 'Native tsnet operation failed';
-    throw new TsnetError(msg, normalizeErrorCode(env.code));
-  }
-  const data = env.data;
-  if (!data) {
-    return createInitialStatus();
-  }
-  const state = normalizeState(data.state);
-  const httpAddr = typeof data.httpProxyAddr === 'string' ? data.httpProxyAddr : '';
-  const httpHp = parseHostPort(httpAddr);
-  const socksAddr = typeof data.socks5ProxyAddr === 'string' ? data.socks5ProxyAddr : '';
-  const socksHp = parseHostPort(socksAddr);
-  const ips: string[] = [];
-  if (Array.isArray(data.tailnetIps)) {
-    for (let i = 0; i < data.tailnetIps.length; i++) {
-      if (typeof data.tailnetIps[i] === 'string') {
-        ips.push(data.tailnetIps[i]);
+  return parseStatusEnvelopeWithSecrets(rawJson).status;
+}
+
+export function parseFetchEnvelope(rawJson: string): TsnetFetchResponse {
+  const data = unwrapEnvelope<RawFetchData>(rawJson);
+  const headers: Record<string, string> = {};
+  if (data && data.headers && typeof data.headers === 'object') {
+    const keys = Object.keys(data.headers);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = data.headers[k];
+      if (typeof v === 'string') {
+        headers[k] = v;
       }
     }
   }
   return {
-    state: state,
-    hostname: typeof data.hostname === 'string' ? data.hostname : '',
-    tailnetIp: typeof data.tailnetIp === 'string' ? data.tailnetIp : '',
-    tailnetIps: ips,
-    magicDnsSuffix: typeof data.magicDnsSuffix === 'string' ? data.magicDnsSuffix : '',
-    authUrl: typeof data.authUrl === 'string' ? data.authUrl : '',
-    httpProxyAddr: httpAddr,
-    httpProxyHost: httpHp.host,
-    httpProxyPort: httpHp.port,
-    socks5ProxyAddr: socksAddr,
-    socks5ProxyHost: socksHp.host,
-    socks5ProxyPort: socksHp.port,
-    proxyUsername: typeof data.proxyUsername === 'string' ? data.proxyUsername : '',
-    proxyPassword: typeof data.proxyPassword === 'string' ? data.proxyPassword : '',
-    proxyRealm: typeof data.proxyRealm === 'string' ? data.proxyRealm : '',
-    lastError: typeof data.lastError === 'string' ? data.lastError : '',
-    running: state === 'connected' || state === 'connecting' || httpHp.port > 0,
+    statusCode: data && typeof data.statusCode === 'number' ? data.statusCode : 0,
+    status: data && typeof data.status === 'string' ? data.status : '',
+    finalUrl: data && typeof data.finalUrl === 'string' ? data.finalUrl : '',
+    headers: headers,
+    bodyBase64: data && typeof data.bodyBase64 === 'string' ? data.bodyBase64 : '',
+    bodyText: data && typeof data.bodyText === 'string' ? data.bodyText : '',
+    truncated: data !== undefined && data.truncated === true,
+  };
+}
+
+export function parseForwardEnvelope(rawJson: string): TsnetForwardInfo {
+  const data = unwrapEnvelope<RawForward>(rawJson);
+  const fwd = parseForwardItem(data);
+  if (fwd.id.length === 0 || fwd.localPort <= 0) {
+    throw new TsnetError('Invalid port forward response from native tsnet core', TsnetErrorCode.INVALID_ENVELOPE);
+  }
+  return fwd;
+}
+
+export function parseEventJson(rawJson: string): TsnetEvent | null {
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(rawJson) as Object;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const ev = parsed as RawEventData;
+  const t = ev.type;
+  if (t !== 'state_changed' && t !== 'auth_url' && t !== 'peers_updated' && t !== 'health_changed') {
+    return null;
+  }
+  return {
+    type: t,
+    timestampMs: typeof ev.timestampMs === 'number' ? ev.timestampMs : 0,
+    status: ev.status ? parseRawStatusData(ev.status).status : null,
+    authUrl: typeof ev.authUrl === 'string' ? ev.authUrl : '',
+    peers: parsePeersArray(ev.peers),
+    health: parseStringArray(ev.health),
   };
 }

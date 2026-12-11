@@ -5,11 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
 
@@ -18,6 +22,7 @@ type tsnetNode struct {
 
 	mu          sync.Mutex
 	server      *tsnet.Server
+	encStore    *EncryptedFileStore
 	info        NodeInfo
 	starting    bool
 	startDone   chan struct{}
@@ -42,9 +47,21 @@ func (n *tsnetNode) Start(ctx context.Context) (NodeInfo, error) {
 		n.mu.Unlock()
 		return NodeInfo{}, errors.New("tsnet node is closed")
 	}
+	tsnetDir := filepath.Join(n.opts.StateDir, "tsnet")
 	if n.server == nil {
+		var store ipn.StateStore
+		if len(n.opts.StateEncryptionKey) == 32 {
+			enc, err := NewEncryptedFileStore(filepath.Join(tsnetDir, "tailscaled.state"), n.opts.StateEncryptionKey)
+			if err != nil {
+				n.mu.Unlock()
+				return NodeInfo{}, fmt.Errorf("init encrypted state store: %w", err)
+			}
+			n.encStore = enc
+			store = enc
+		}
 		n.server = &tsnet.Server{
-			Dir:        filepath.Join(n.opts.StateDir, "tsnet"),
+			Dir:        tsnetDir,
+			Store:      store,
 			Hostname:   n.opts.Hostname,
 			AuthKey:    n.opts.AuthKey,
 			ControlURL: n.opts.ControlURL,
@@ -73,8 +90,7 @@ func (n *tsnetNode) Start(ctx context.Context) (NodeInfo, error) {
 		return NodeInfo{}, err
 	}
 
-	// Start a lightweight IPN bus watcher to capture interactive AuthURL
-	// immediately and keep TailnetIPs/MagicDNSSuffix fresh after startup.
+	// Start IPN bus watcher for live AuthURL, peer Direct/DERP status, and health warnings.
 	n.startIPNWatcher(s)
 
 	status, err := s.Up(ctx)
@@ -85,22 +101,89 @@ func (n *tsnetNode) Start(ctx context.Context) (NodeInfo, error) {
 		return NodeInfo{}, err
 	}
 
-	var info NodeInfo
-	if status != nil {
-		for _, ip := range status.TailscaleIPs {
-			info.TailnetIPs = append(info.TailnetIPs, ip.String())
-		}
-		if status.CurrentTailnet != nil {
-			info.MagicDNSSuffix = strings.TrimSuffix(status.CurrentTailnet.MagicDNSSuffix, ".")
+	// Apply Exit Node preferences if requested.
+	if n.opts.ExitNode != "" {
+		if lc, lcErr := s.LocalClient(); lcErr == nil {
+			if prefErr := applyExitNodePrefs(ctx, lc, n.opts.ExitNode, n.opts.ExitNodeAllowLANAccess); prefErr != nil && n.opts.Logf != nil {
+				n.opts.Logf("apply exit node %q failed: %v", n.opts.ExitNode, prefErr)
+			}
 		}
 	}
 
+	info := extractNodeInfo(status, "")
 	n.mu.Lock()
 	if !n.closed {
 		n.info = info
 	}
 	n.mu.Unlock()
 	return info, nil
+}
+
+func applyExitNodePrefs(ctx context.Context, lc interface {
+	EditPrefs(context.Context, *ipn.MaskedPrefs) (*ipn.Prefs, error)
+}, exitNode string, allowLAN bool) error {
+	mp := &ipn.MaskedPrefs{
+		ExitNodeAllowLANAccessSet: true,
+		Prefs: ipn.Prefs{
+			ExitNodeAllowLANAccess: allowLAN,
+		},
+	}
+	if ip, err := netip.ParseAddr(exitNode); err == nil {
+		mp.ExitNodeIPSet = true
+		mp.Prefs.ExitNodeIP = ip.Unmap()
+	} else {
+		mp.ExitNodeIDSet = true
+		mp.Prefs.ExitNodeID = tailcfg.StableNodeID(exitNode)
+	}
+	_, err := lc.EditPrefs(ctx, mp)
+	return err
+}
+
+func extractNodeInfo(status *ipnstate.Status, authURL string) NodeInfo {
+	var info NodeInfo
+	info.AuthURL = authURL
+	if status == nil {
+		return info
+	}
+	for _, ip := range status.TailscaleIPs {
+		info.TailnetIPs = append(info.TailnetIPs, ip.String())
+	}
+	if status.CurrentTailnet != nil {
+		info.MagicDNSSuffix = strings.TrimSuffix(status.CurrentTailnet.MagicDNSSuffix, ".")
+	}
+	if len(status.Health) > 0 {
+		info.Health = append([]string(nil), status.Health...)
+	}
+	if len(status.Peer) > 0 {
+		peers := make([]PeerSummary, 0, len(status.Peer))
+		for _, ps := range status.Peer {
+			if ps == nil {
+				continue
+			}
+			pIPs := make([]string, 0, len(ps.TailscaleIPs))
+			for _, ip := range ps.TailscaleIPs {
+				pIPs = append(pIPs, ip.String())
+			}
+			peers = append(peers, PeerSummary{
+				ID:         string(ps.ID),
+				Hostname:   ps.HostName,
+				DNSName:    strings.TrimSuffix(ps.DNSName, "."),
+				TailnetIPs: pIPs,
+				Online:     ps.Online,
+				Direct:     strings.TrimSpace(ps.CurAddr) != "",
+				Relay:      ps.Relay,
+				ExitNode:   ps.ExitNode,
+			})
+		}
+		sort.Slice(peers, func(i, j int) bool {
+			if peers[i].Online != peers[j].Online {
+				return peers[i].Online
+			}
+			return peers[i].Hostname < peers[j].Hostname
+		})
+		info.Peers = peers
+	}
+	return info
 }
 
 func (n *tsnetNode) startIPNWatcher(s *tsnet.Server) {
@@ -132,7 +215,8 @@ func (n *tsnetNode) startIPNWatcher(s *tsnet.Server) {
 			}
 		}()
 
-		watcher, wErr := lc.WatchIPNBus(watchCtx, ipn.NotifyInitialState)
+		opts := ipn.NotifyInitialState | ipn.NotifyInitialHealthState | ipn.NotifyPeerChanges
+		watcher, wErr := lc.WatchIPNBus(watchCtx, opts)
 		if wErr != nil {
 			return
 		}
@@ -143,40 +227,48 @@ func (n *tsnetNode) startIPNWatcher(s *tsnet.Server) {
 			if nextErr != nil {
 				return
 			}
-			refreshStatus := notify.SelfChange != nil || (notify.State != nil && *notify.State == ipn.Running)
+
+			authURLChanged := false
+			refreshStatus := notify.SelfChange != nil ||
+				len(notify.PeersChanged) > 0 ||
+				len(notify.PeersRemoved) > 0 ||
+				notify.Health != nil ||
+				(notify.State != nil && *notify.State == ipn.Running)
+
 			n.mu.Lock()
 			if n.closed {
 				n.mu.Unlock()
 				return
 			}
-			if notify.BrowseToURL != nil && *notify.BrowseToURL != "" {
+			if notify.BrowseToURL != nil && *notify.BrowseToURL != "" && n.info.AuthURL != *notify.BrowseToURL {
 				n.info.AuthURL = *notify.BrowseToURL
+				authURLChanged = true
 			}
-			if notify.State != nil && *notify.State == ipn.Running {
+			if notify.State != nil && *notify.State == ipn.Running && n.info.AuthURL != "" {
 				n.info.AuthURL = ""
+				authURLChanged = true
 			}
+			snapForAuth := n.cloneInfoLocked()
 			n.mu.Unlock()
 
+			if authURLChanged && n.opts.OnUpdate != nil {
+				n.opts.OnUpdate(snapForAuth)
+			}
+
 			if refreshStatus {
-				if st, stErr := lc.StatusWithoutPeers(watchCtx); stErr == nil && st != nil {
-					var ips []string
-					for _, ip := range st.TailscaleIPs {
-						ips = append(ips, ip.String())
-					}
-					var suffix string
-					if st.CurrentTailnet != nil {
-						suffix = strings.TrimSuffix(st.CurrentTailnet.MagicDNSSuffix, ".")
-					}
+				if st, stErr := lc.Status(watchCtx); stErr == nil && st != nil {
 					n.mu.Lock()
 					if !n.closed {
-						if len(ips) > 0 {
-							n.info.TailnetIPs = ips
+						curAuth := n.info.AuthURL
+						n.info = extractNodeInfo(st, curAuth)
+						updated := n.cloneInfoLocked()
+						n.mu.Unlock()
+						if n.opts.OnUpdate != nil {
+							n.opts.OnUpdate(updated)
 						}
-						if suffix != "" {
-							n.info.MagicDNSSuffix = suffix
-						}
+					} else {
+						n.mu.Unlock()
 					}
-					n.mu.Unlock()
 				}
 			}
 		}
@@ -211,14 +303,31 @@ func (n *tsnetNode) Dial(ctx context.Context, network, addr string) (net.Conn, e
 	return s.Dial(ctx, network, addr)
 }
 
-func (n *tsnetNode) Info() NodeInfo {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+func (n *tsnetNode) cloneInfoLocked() NodeInfo {
 	out := n.info
 	if len(n.info.TailnetIPs) > 0 {
 		out.TailnetIPs = append([]string(nil), n.info.TailnetIPs...)
 	}
+	if len(n.info.Health) > 0 {
+		out.Health = append([]string(nil), n.info.Health...)
+	}
+	if len(n.info.Peers) > 0 {
+		out.Peers = make([]PeerSummary, len(n.info.Peers))
+		for i, p := range n.info.Peers {
+			cp := p
+			if len(p.TailnetIPs) > 0 {
+				cp.TailnetIPs = append([]string(nil), p.TailnetIPs...)
+			}
+			out.Peers[i] = cp
+		}
+	}
 	return out
+}
+
+func (n *tsnetNode) Info() NodeInfo {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.cloneInfoLocked()
 }
 
 func (n *tsnetNode) Close() error {
@@ -234,7 +343,9 @@ func (n *tsnetNode) Close() error {
 	n.watchDone = nil
 	startDone := n.startDone
 	s := n.server
+	enc := n.encStore
 	n.server = nil
+	n.encStore = nil
 	n.info = NodeInfo{}
 	n.mu.Unlock()
 
@@ -244,12 +355,15 @@ func (n *tsnetNode) Close() error {
 	if watchDone != nil {
 		<-watchDone
 	}
-	// Honor tsnet.Server contract: Close must not run concurrently with Start.
 	if startDone != nil {
 		<-startDone
 	}
+	var err error
 	if s != nil {
-		return s.Close()
+		err = s.Close()
 	}
-	return nil
+	if enc != nil {
+		enc.ZeroKey()
+	}
+	return err
 }

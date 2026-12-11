@@ -63,8 +63,12 @@ if [ ! -f "$BUILT_NAPI_SO" ]; then
 fi
 
 DYN_INFO="$("$READELF_BIN" -d "$BUILT_NAPI_SO")"
-if ! printf '%s\n' "$DYN_INFO" | grep -Eq 'NEEDED.*\[libtsnet_ohos\.so\]'; then
-  echo "ERROR: libtsnet_ohos_napi.so missing DT_NEEDED [libtsnet_ohos.so]" >&2
+if ! printf '%s\n' "$DYN_INFO" | grep -Eq 'NEEDED.*\[libace_napi\.z\.so\]'; then
+  echo "ERROR: libtsnet_ohos_napi.so missing DT_NEEDED [libace_napi.z.so]" >&2
+  exit 1
+fi
+if printf '%s\n' "$DYN_INFO" | grep -Eq 'NEEDED.*\[libtsnet_ohos\.so\]'; then
+  echo "ERROR: libtsnet_ohos_napi.so must lazy-dlopen libtsnet_ohos.so (no eager DT_NEEDED)" >&2
   exit 1
 fi
 if printf '%s\n' "$DYN_INFO" | grep -q 'libc++_shared.so'; then
@@ -79,6 +83,15 @@ if "$READELF_BIN" -r "$BUILT_NAPI_SO" | grep -Eq "TLS_TPREL|TPOFF"; then
   echo "ERROR: libtsnet_ohos_napi.so contains musl-incompatible TLS relocations" >&2
   exit 1
 fi
+
+GO_SO="$HARMONY_DIR/library/libs/arm64-v8a/libtsnet_ohos.so"
+GO_SYMS="$("$READELF_BIN" --dyn-syms "$GO_SO")"
+for sym in tsnet_start tsnet_fetch tsnet_open_forward tsnet_close_forward tsnet_set_event_callback tsnet_free_string; do
+  if ! printf '%s\n' "$GO_SYMS" | grep -Eq "\b${sym}\b"; then
+    echo "ERROR: libtsnet_ohos.so missing required exported C-ABI symbol $sym" >&2
+    exit 1
+  fi
+done
 
 HAR_PATH="$HARMONY_DIR/library/build/default/outputs/default/library.har"
 HAR_LIST="$(tar -tzf "$HAR_PATH")"
@@ -106,7 +119,7 @@ if [ ! -f "$INDEX_FILE" ]; then
   echo "ERROR: Release HAR missing package/Index.ets" >&2
   exit 1
 fi
-for sym in TsnetClient HarmonyAppProxy NativeTsnetBridge TsnetError TsnetErrorCode; do
+for sym in TsnetClient HarmonyAppProxy HarmonyHuksKeyStore NativeTsnetBridge TsnetError TsnetErrorCode; do
   if ! grep -Eq "\b${sym}\b" "$INDEX_FILE"; then
     echo "ERROR: Release HAR index missing public symbol $sym" >&2
     exit 1

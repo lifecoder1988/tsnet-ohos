@@ -7,6 +7,7 @@ package main
 #include <stdlib.h>
 
 extern void ohos_hilog_write_private(int level, const char* tag, const char* msg);
+extern void ohos_dispatch_event_json(const char* event_json);
 */
 import "C"
 
@@ -24,9 +25,6 @@ const mobileMemoryLimitBytes = 64 << 20 // 64 MiB soft GC target for mobile sand
 var defaultController *controller
 
 func init() {
-	// Keep dlopen() initialization instant on the ArkTS UI thread:
-	// defer /etc/ssl/certs/cacert.pem file I/O to the first Start() call on
-	// the native background worker thread, and tune Go's GC/CPU footprint for mobile.
 	if runtime.NumCPU() > 2 {
 		runtime.GOMAXPROCS(2)
 	}
@@ -34,6 +32,7 @@ func init() {
 	debug.SetMemoryLimit(mobileMemoryLimitBytes)
 
 	defaultController = newController(ohoscompat.Init, hilogPrintf)
+	defaultController.SetEventSink(dispatchNativeEvent)
 }
 
 func hilogPrintf(format string, args ...any) {
@@ -42,6 +41,12 @@ func hilogPrintf(format string, args ...any) {
 	cMsg := C.CString(msg)
 	C.ohos_hilog_write_private(4, cTag, cMsg)
 	C.free(unsafe.Pointer(cTag))
+	C.free(unsafe.Pointer(cMsg))
+}
+
+func dispatchNativeEvent(eventJSON string) {
+	cMsg := C.CString(eventJSON)
+	C.ohos_dispatch_event_json(cMsg)
 	C.free(unsafe.Pointer(cMsg))
 }
 
@@ -87,6 +92,33 @@ func tsnet_pause() (ret *C.char) {
 func tsnet_resume() (ret *C.char) {
 	defer recoverCBridge("tsnet_resume", &ret)
 	return toCString(defaultController.Resume())
+}
+
+//export tsnet_fetch
+func tsnet_fetch(reqJSON *C.char) (ret *C.char) {
+	defer recoverCBridge("tsnet_fetch", &ret)
+	if reqJSON == nil {
+		return toCString(marshalEnvelope(nil, errCodeInvalidArgument, fmt.Errorf("reqJSON is null")))
+	}
+	return toCString(defaultController.Fetch(C.GoString(reqJSON)))
+}
+
+//export tsnet_open_forward
+func tsnet_open_forward(targetAddr *C.char) (ret *C.char) {
+	defer recoverCBridge("tsnet_open_forward", &ret)
+	if targetAddr == nil {
+		return toCString(marshalEnvelope(nil, errCodeInvalidArgument, fmt.Errorf("targetAddr is null")))
+	}
+	return toCString(defaultController.OpenForward(C.GoString(targetAddr)))
+}
+
+//export tsnet_close_forward
+func tsnet_close_forward(forwardID *C.char) (ret *C.char) {
+	defer recoverCBridge("tsnet_close_forward", &ret)
+	if forwardID == nil {
+		return toCString(marshalEnvelope(nil, errCodeInvalidArgument, fmt.Errorf("forwardID is null")))
+	}
+	return toCString(defaultController.CloseForward(C.GoString(forwardID)))
 }
 
 //export tsnet_clear_state

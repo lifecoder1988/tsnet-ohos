@@ -1,7 +1,7 @@
 {
   name: '@tsnet/ohos',
-  version: '0.2.0',
-  description: 'Embedded Tailscale (tsnet) userspace WireGuard tunnel for HarmonyOS NEXT without system VPN privileges.',
+  version: '0.5.0',
+  description: 'Embedded Tailscale (tsnet) userspace WireGuard tunnel, direct fetch, local TCP port forwarding, and HUKS-encrypted state for HarmonyOS NEXT without system VPN privileges.',
   main: 'Index.ets',
   author: 'tsnet-ohos contributors',
   license: 'MIT',

@@ -1,32 +1,60 @@
 #include "napi/native_api.h"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-extern char* tsnet_start(char* cfgJSON);
-extern char* tsnet_status(void);
-extern char* tsnet_notify_network_change(void);
-extern char* tsnet_pause(void);
-extern char* tsnet_resume(void);
-extern char* tsnet_clear_state(void);
-extern char* tsnet_clear_state_dir(char* stateDir);
-extern char* tsnet_stop(void);
-extern void tsnet_free_string(char* ptr);
-
 #define TSNET_MAX_ARG_BYTES (1024u * 1024u) /* 1 MiB */
-#define TSNET_MAX_INFLIGHT_CALLS 8u
+#define TSNET_MAX_INFLIGHT_CALLS 16u
+#define TSNET_EVENT_QUEUE_CAPACITY 64u
 
 typedef char* (*NoArgFn)(void);
 typedef char* (*OneArgFn)(char*);
+typedef void (*FreeStringFn)(char*);
+typedef void (*EventCbFn)(const char*);
+typedef void (*SetEventCbFn)(EventCbFn);
+
+typedef enum OpKind {
+  OP_START = 0,
+  OP_STATUS,
+  OP_NOTIFY_NETWORK_CHANGE,
+  OP_PAUSE,
+  OP_RESUME,
+  OP_FETCH,
+  OP_OPEN_FORWARD,
+  OP_CLOSE_FORWARD,
+  OP_CLEAR_STATE,
+  OP_CLEAR_STATE_DIR,
+  OP_STOP
+} OpKind;
+
+typedef struct CoreSymbols {
+  void* handle;
+  OneArgFn start;
+  NoArgFn status;
+  NoArgFn notify_network_change;
+  NoArgFn pause;
+  NoArgFn resume;
+  OneArgFn fetch;
+  OneArgFn open_forward;
+  OneArgFn close_forward;
+  NoArgFn clear_state;
+  OneArgFn clear_state_dir;
+  NoArgFn stop;
+  FreeStringFn free_string;
+  SetEventCbFn set_event_callback;
+  bool loaded;
+  char load_err[256];
+} CoreSymbols;
 
 typedef struct WorkItem {
+  OpKind op;
   napi_deferred deferred;
   napi_threadsafe_function tsfn;
-  NoArgFn no_arg_fn;
-  OneArgFn one_arg_fn;
   char* arg;
   size_t arg_len;
   char* result;
@@ -34,8 +62,14 @@ typedef struct WorkItem {
   bool failed;
 } WorkItem;
 
+static pthread_mutex_t g_core_mu = PTHREAD_MUTEX_INITIALIZER;
+static CoreSymbols g_core = {0};
+
 static pthread_mutex_t g_inflight_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int g_inflight_count = 0;
+
+static pthread_mutex_t g_event_mu = PTHREAD_MUTEX_INITIALIZER;
+static napi_threadsafe_function g_event_tsfn = NULL;
 
 static void secure_zero(void* ptr, size_t len) {
   if (ptr == NULL || len == 0) {
@@ -83,6 +117,110 @@ static void release_inflight_slot(void) {
     g_inflight_count--;
   }
   pthread_mutex_unlock(&g_inflight_mu);
+}
+
+/*
+ * Native push-event trampoline invoked from Go's IPN watcher goroutine.
+ * Dispatches non-blockingly into the registered ArkTS TSFN so Go can never
+ * deadlock against the UI thread.
+ */
+static void on_native_event(const char* event_json) {
+  if (event_json == NULL) {
+    return;
+  }
+  pthread_mutex_lock(&g_event_mu);
+  napi_threadsafe_function tsfn = g_event_tsfn;
+  if (tsfn == NULL) {
+    pthread_mutex_unlock(&g_event_mu);
+    return;
+  }
+  size_t len = strlen(event_json);
+  char* copy = (char*)malloc(len + 1);
+  if (copy == NULL) {
+    pthread_mutex_unlock(&g_event_mu);
+    return;
+  }
+  memcpy(copy, event_json, len + 1);
+  napi_status st = napi_call_threadsafe_function(tsfn, copy, napi_tsfn_nonblocking);
+  pthread_mutex_unlock(&g_event_mu);
+  if (st != napi_ok) {
+    free(copy);
+  }
+}
+
+static void deliver_event_on_js_thread(napi_env env, napi_value js_cb, void* context, void* data) {
+  (void)context;
+  char* event_json = (char*)data;
+  if (event_json == NULL) {
+    return;
+  }
+  if (env != NULL && js_cb != NULL) {
+    napi_value undef = NULL;
+    napi_value arg = NULL;
+    if (napi_get_undefined(env, &undef) == napi_ok &&
+        napi_create_string_utf8(env, event_json, strlen(event_json), &arg) == napi_ok) {
+      napi_value ignored = NULL;
+      (void)napi_call_function(env, undef, js_cb, 1, &arg, &ignored);
+    }
+  }
+  free(event_json);
+}
+
+/*
+ * Lazily dlopen("libtsnet_ohos.so") on the background worker thread so importing
+ * @tsnet/ohos incurs zero 17 MB Go runtime load cost during HarmonyOS app cold start.
+ */
+static bool ensure_core_loaded(void) {
+  pthread_mutex_lock(&g_core_mu);
+  if (g_core.loaded) {
+    pthread_mutex_unlock(&g_core_mu);
+    return true;
+  }
+
+  void* h = dlopen("libtsnet_ohos.so", RTLD_NOW | RTLD_LOCAL);
+  if (h == NULL) {
+    const char* err = dlerror();
+    snprintf(g_core.load_err, sizeof(g_core.load_err), "dlopen libtsnet_ohos.so failed: %s", err ? err : "unknown");
+    pthread_mutex_unlock(&g_core_mu);
+    return false;
+  }
+
+  g_core.handle = h;
+  g_core.start = (OneArgFn)dlsym(h, "tsnet_start");
+  g_core.status = (NoArgFn)dlsym(h, "tsnet_status");
+  g_core.notify_network_change = (NoArgFn)dlsym(h, "tsnet_notify_network_change");
+  g_core.pause = (NoArgFn)dlsym(h, "tsnet_pause");
+  g_core.resume = (NoArgFn)dlsym(h, "tsnet_resume");
+  g_core.fetch = (OneArgFn)dlsym(h, "tsnet_fetch");
+  g_core.open_forward = (OneArgFn)dlsym(h, "tsnet_open_forward");
+  g_core.close_forward = (OneArgFn)dlsym(h, "tsnet_close_forward");
+  g_core.clear_state = (NoArgFn)dlsym(h, "tsnet_clear_state");
+  g_core.clear_state_dir = (OneArgFn)dlsym(h, "tsnet_clear_state_dir");
+  g_core.stop = (NoArgFn)dlsym(h, "tsnet_stop");
+  g_core.free_string = (FreeStringFn)dlsym(h, "tsnet_free_string");
+  g_core.set_event_callback = (SetEventCbFn)dlsym(h, "tsnet_set_event_callback");
+
+  if (!g_core.start || !g_core.status || !g_core.notify_network_change || !g_core.pause ||
+      !g_core.resume || !g_core.fetch || !g_core.open_forward || !g_core.close_forward ||
+      !g_core.clear_state || !g_core.clear_state_dir || !g_core.stop || !g_core.free_string ||
+      !g_core.set_event_callback) {
+    snprintf(g_core.load_err, sizeof(g_core.load_err), "libtsnet_ohos.so missing required tsnet_* exports");
+    pthread_mutex_unlock(&g_core_mu);
+    return false;
+  }
+
+  g_core.loaded = true;
+  SetEventCbFn set_cb = g_core.set_event_callback;
+  pthread_mutex_unlock(&g_core_mu);
+
+  /* If ArkTS already registered an event callback before first start(), hook it now. */
+  pthread_mutex_lock(&g_event_mu);
+  bool has_listener = (g_event_tsfn != NULL);
+  pthread_mutex_unlock(&g_event_mu);
+  if (has_listener && set_cb != NULL) {
+    set_cb(on_native_event);
+  }
+  return true;
 }
 
 static napi_value make_js_error(napi_env env, const char* msg) {
@@ -142,35 +280,88 @@ static void complete_on_js_thread(napi_env env, napi_value js_cb, void* context,
   free_work_item(item);
 }
 
-/*
- * Run each blocking Go CGO call on a dedicated bounded detached pthread rather
- * than HarmonyOS's shared 4-thread libuv pool. This prevents 45s tsnet.Up()
- * calls from starving host I/O / triggering APP_FREEZE, while still letting
- * stop()/pause() execute immediately to cancel an in-flight start().
- */
 static void* run_work_thread(void* arg_ptr) {
   WorkItem* item = (WorkItem*)arg_ptr;
   char* raw = NULL;
-  if (item->one_arg_fn != NULL) {
-    raw = item->one_arg_fn(item->arg != NULL ? item->arg : (char*)"");
-  } else if (item->no_arg_fn != NULL) {
-    raw = item->no_arg_fn();
-  }
 
-  if (raw == NULL) {
-    item->failed = true;
-  } else {
-    size_t len = strlen(raw);
+  /* Fast-path status/stop/pause before Go core is even loaded to preserve zero cold-start cost. */
+  pthread_mutex_lock(&g_core_mu);
+  bool already_loaded = g_core.loaded;
+  pthread_mutex_unlock(&g_core_mu);
+
+  if (!already_loaded && (item->op == OP_STATUS || item->op == OP_STOP || item->op == OP_PAUSE)) {
+    const char* stopped_json = "{\"ok\":true,\"data\":{\"state\":\"stopped\"}}";
+    size_t len = strlen(stopped_json);
     char* copy = (char*)malloc(len + 1);
-    if (copy == NULL) {
-      item->failed = true;
+    if (copy != NULL) {
+      memcpy(copy, stopped_json, len + 1);
+      item->result = copy;
+      item->result_len = len;
     } else {
-      memcpy(copy, raw, len + 1);
+      item->failed = true;
+    }
+  } else if (!ensure_core_loaded()) {
+    item->failed = true;
+    size_t len = strlen(g_core.load_err);
+    char* copy = (char*)malloc(len + 1);
+    if (copy != NULL) {
+      memcpy(copy, g_core.load_err, len + 1);
       item->result = copy;
       item->result_len = len;
     }
-    secure_zero(raw, len);
-    tsnet_free_string(raw);
+  } else {
+    char* arg = item->arg != NULL ? item->arg : (char*)"";
+    switch (item->op) {
+      case OP_START:
+        raw = g_core.start(arg);
+        break;
+      case OP_STATUS:
+        raw = g_core.status();
+        break;
+      case OP_NOTIFY_NETWORK_CHANGE:
+        raw = g_core.notify_network_change();
+        break;
+      case OP_PAUSE:
+        raw = g_core.pause();
+        break;
+      case OP_RESUME:
+        raw = g_core.resume();
+        break;
+      case OP_FETCH:
+        raw = g_core.fetch(arg);
+        break;
+      case OP_OPEN_FORWARD:
+        raw = g_core.open_forward(arg);
+        break;
+      case OP_CLOSE_FORWARD:
+        raw = g_core.close_forward(arg);
+        break;
+      case OP_CLEAR_STATE:
+        raw = g_core.clear_state();
+        break;
+      case OP_CLEAR_STATE_DIR:
+        raw = g_core.clear_state_dir(arg);
+        break;
+      case OP_STOP:
+        raw = g_core.stop();
+        break;
+    }
+
+    if (raw == NULL) {
+      item->failed = true;
+    } else {
+      size_t len = strlen(raw);
+      char* copy = (char*)malloc(len + 1);
+      if (copy == NULL) {
+        item->failed = true;
+      } else {
+        memcpy(copy, raw, len + 1);
+        item->result = copy;
+        item->result_len = len;
+      }
+      secure_zero(raw, len);
+      g_core.free_string(raw);
+    }
   }
 
   napi_threadsafe_function tsfn = item->tsfn;
@@ -258,8 +449,7 @@ static bool read_string_arg(
 static napi_value enqueue_work(
     napi_env env,
     const char* resource_name,
-    NoArgFn no_arg_fn,
-    OneArgFn one_arg_fn,
+    OpKind op,
     char* arg,
     size_t arg_len
 ) {
@@ -276,8 +466,7 @@ static napi_value enqueue_work(
     free(arg);
     return rejected_promise(env, "out of memory allocating work item");
   }
-  item->no_arg_fn = no_arg_fn;
-  item->one_arg_fn = one_arg_fn;
+  item->op = op;
   item->arg = arg;
   item->arg_len = arg_len;
 
@@ -357,27 +546,57 @@ static napi_value napi_start(napi_env env, napi_callback_info info) {
   if (!read_string_arg(env, info, false, &cfg_json, &cfg_len, &err_msg)) {
     return rejected_promise(env, err_msg);
   }
-  return enqueue_work(env, "tsnet_start", NULL, tsnet_start, cfg_json, cfg_len);
+  return enqueue_work(env, "tsnet_start", OP_START, cfg_json, cfg_len);
 }
 
 static napi_value napi_status_fn(napi_env env, napi_callback_info info) {
   (void)info;
-  return enqueue_work(env, "tsnet_status", tsnet_status, NULL, NULL, 0);
+  return enqueue_work(env, "tsnet_status", OP_STATUS, NULL, 0);
 }
 
 static napi_value napi_notify_network_change(napi_env env, napi_callback_info info) {
   (void)info;
-  return enqueue_work(env, "tsnet_notify_network_change", tsnet_notify_network_change, NULL, NULL, 0);
+  return enqueue_work(env, "tsnet_notify_network_change", OP_NOTIFY_NETWORK_CHANGE, NULL, 0);
 }
 
 static napi_value napi_pause(napi_env env, napi_callback_info info) {
   (void)info;
-  return enqueue_work(env, "tsnet_pause", tsnet_pause, NULL, NULL, 0);
+  return enqueue_work(env, "tsnet_pause", OP_PAUSE, NULL, 0);
 }
 
 static napi_value napi_resume(napi_env env, napi_callback_info info) {
   (void)info;
-  return enqueue_work(env, "tsnet_resume", tsnet_resume, NULL, NULL, 0);
+  return enqueue_work(env, "tsnet_resume", OP_RESUME, NULL, 0);
+}
+
+static napi_value napi_fetch(napi_env env, napi_callback_info info) {
+  char* req_json = NULL;
+  size_t req_len = 0;
+  const char* err_msg = NULL;
+  if (!read_string_arg(env, info, false, &req_json, &req_len, &err_msg)) {
+    return rejected_promise(env, err_msg);
+  }
+  return enqueue_work(env, "tsnet_fetch", OP_FETCH, req_json, req_len);
+}
+
+static napi_value napi_open_forward(napi_env env, napi_callback_info info) {
+  char* target = NULL;
+  size_t target_len = 0;
+  const char* err_msg = NULL;
+  if (!read_string_arg(env, info, false, &target, &target_len, &err_msg)) {
+    return rejected_promise(env, err_msg);
+  }
+  return enqueue_work(env, "tsnet_open_forward", OP_OPEN_FORWARD, target, target_len);
+}
+
+static napi_value napi_close_forward(napi_env env, napi_callback_info info) {
+  char* fwd_id = NULL;
+  size_t id_len = 0;
+  const char* err_msg = NULL;
+  if (!read_string_arg(env, info, false, &fwd_id, &id_len, &err_msg)) {
+    return rejected_promise(env, err_msg);
+  }
+  return enqueue_work(env, "tsnet_close_forward", OP_CLOSE_FORWARD, fwd_id, id_len);
 }
 
 static napi_value napi_clear_state(napi_env env, napi_callback_info info) {
@@ -388,14 +607,76 @@ static napi_value napi_clear_state(napi_env env, napi_callback_info info) {
     return rejected_promise(env, err_msg);
   }
   if (state_dir != NULL) {
-    return enqueue_work(env, "tsnet_clear_state_dir", NULL, tsnet_clear_state_dir, state_dir, dir_len);
+    return enqueue_work(env, "tsnet_clear_state_dir", OP_CLEAR_STATE_DIR, state_dir, dir_len);
   }
-  return enqueue_work(env, "tsnet_clear_state", tsnet_clear_state, NULL, NULL, 0);
+  return enqueue_work(env, "tsnet_clear_state", OP_CLEAR_STATE, NULL, 0);
 }
 
 static napi_value napi_stop(napi_env env, napi_callback_info info) {
   (void)info;
-  return enqueue_work(env, "tsnet_stop", tsnet_stop, NULL, NULL, 0);
+  return enqueue_work(env, "tsnet_stop", OP_STOP, NULL, 0);
+}
+
+static napi_value napi_set_event_callback(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1] = {NULL};
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) {
+    napi_throw_error(env, NULL, "failed to read setEventCallback arguments");
+    return NULL;
+  }
+
+  napi_threadsafe_function new_tsfn = NULL;
+  if (argc >= 1 && argv[0] != NULL) {
+    napi_valuetype vtype = napi_undefined;
+    if (napi_typeof(env, argv[0], &vtype) != napi_ok) {
+      napi_throw_error(env, NULL, "failed to inspect callback type");
+      return NULL;
+    }
+    if (vtype == napi_function) {
+      napi_value res_name = NULL;
+      if (napi_create_string_utf8(env, "tsnet_event_stream", NAPI_AUTO_LENGTH, &res_name) != napi_ok ||
+          napi_create_threadsafe_function(
+              env,
+              argv[0],
+              NULL,
+              res_name,
+              TSNET_EVENT_QUEUE_CAPACITY,
+              1,
+              NULL,
+              NULL,
+              NULL,
+              deliver_event_on_js_thread,
+              &new_tsfn) != napi_ok) {
+        napi_throw_error(env, NULL, "failed to create event stream threadsafe function");
+        return NULL;
+      }
+      /* Unref so an idle event listener does not keep the JS event loop alive on exit. */
+      (void)napi_unref_threadsafe_function(env, new_tsfn);
+    } else if (vtype != napi_null && vtype != napi_undefined) {
+      napi_throw_type_error(env, NULL, "setEventCallback expects a function or null");
+      return NULL;
+    }
+  }
+
+  pthread_mutex_lock(&g_event_mu);
+  napi_threadsafe_function old_tsfn = g_event_tsfn;
+  g_event_tsfn = new_tsfn;
+  pthread_mutex_unlock(&g_event_mu);
+
+  pthread_mutex_lock(&g_core_mu);
+  SetEventCbFn set_cb = g_core.loaded ? g_core.set_event_callback : NULL;
+  pthread_mutex_unlock(&g_core_mu);
+  if (set_cb != NULL) {
+    set_cb(new_tsfn != NULL ? on_native_event : NULL);
+  }
+
+  if (old_tsfn != NULL) {
+    (void)napi_release_threadsafe_function(old_tsfn, napi_tsfn_release);
+  }
+
+  napi_value undef = NULL;
+  (void)napi_get_undefined(env, &undef);
+  return undef;
 }
 
 static napi_value init_module(napi_env env, napi_value exports) {
@@ -405,8 +686,12 @@ static napi_value init_module(napi_env env, napi_value exports) {
       {"notifyNetworkChange", NULL, napi_notify_network_change, NULL, NULL, NULL, napi_default, NULL},
       {"pause", NULL, napi_pause, NULL, NULL, NULL, napi_default, NULL},
       {"resume", NULL, napi_resume, NULL, NULL, NULL, napi_default, NULL},
+      {"fetch", NULL, napi_fetch, NULL, NULL, NULL, napi_default, NULL},
+      {"openForward", NULL, napi_open_forward, NULL, NULL, NULL, napi_default, NULL},
+      {"closeForward", NULL, napi_close_forward, NULL, NULL, NULL, napi_default, NULL},
       {"clearState", NULL, napi_clear_state, NULL, NULL, NULL, napi_default, NULL},
       {"stop", NULL, napi_stop, NULL, NULL, NULL, napi_default, NULL},
+      {"setEventCallback", NULL, napi_set_event_callback, NULL, NULL, NULL, napi_default, NULL},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
   return exports;

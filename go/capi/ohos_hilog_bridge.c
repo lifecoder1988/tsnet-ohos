@@ -1,7 +1,13 @@
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <hilog/log.h>
+
+typedef void (*tsnet_event_cb_t)(const char *event_json);
+
+static pthread_mutex_t g_event_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static tsnet_event_cb_t g_event_cb = NULL;
 
 /*
  * Pure-C string deallocator exported by libtsnet_ohos.so (no Go cgo round-trip).
@@ -9,6 +15,30 @@
 __attribute__((visibility("default")))
 void tsnet_free_string(char *ptr) {
   free(ptr);
+}
+
+/*
+ * Registers or clears the C callback that receives asynchronous JSON push events
+ * (state_changed, auth_url, peers_updated, health_changed) from Go.
+ */
+__attribute__((visibility("default")))
+void tsnet_set_event_callback(tsnet_event_cb_t cb) {
+  pthread_mutex_lock(&g_event_cb_mu);
+  g_event_cb = cb;
+  pthread_mutex_unlock(&g_event_cb_mu);
+}
+
+__attribute__((visibility("hidden")))
+void ohos_dispatch_event_json(const char *event_json) {
+  if (event_json == NULL) {
+    return;
+  }
+  pthread_mutex_lock(&g_event_cb_mu);
+  tsnet_event_cb_t cb = g_event_cb;
+  pthread_mutex_unlock(&g_event_cb_mu);
+  if (cb != NULL) {
+    cb(event_json);
+  }
 }
 
 static LogLevel map_prio(int prio) {

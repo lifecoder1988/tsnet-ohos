@@ -50,6 +50,8 @@ type Engine struct {
 	httpServing     bool
 	socks5Ln        net.Listener
 	socks5Serving   bool
+	forwards        map[string]*portForward
+	lastAuthEvent   string
 
 	connSem     chan struct{}
 	connMu      sync.Mutex
@@ -97,6 +99,7 @@ func New(cfg Config) (*Engine, error) {
 		state:        StateStopped,
 		engineCtx:    engCtx,
 		engineCancel: engCancel,
+		forwards:     make(map[string]*portForward),
 		connSem:      make(chan struct{}, norm.MaxConnections),
 		activeConns:  make(map[net.Conn]struct{}),
 	}
@@ -189,8 +192,83 @@ func (e *Engine) statusLocked() StatusSnapshot {
 		if info.AuthURL != "" {
 			snap.AuthURL = info.AuthURL
 		}
+		if len(info.Peers) > 0 {
+			snap.Peers = info.Peers
+		}
+		if len(info.Health) > 0 {
+			snap.Health = info.Health
+		}
 	}
+	snap.Forwards = e.forwardsLocked()
 	return snap
+}
+
+func (e *Engine) emitEvent(ev Event) {
+	handler := e.cfg.EventHandler
+	if handler == nil {
+		return
+	}
+	if ev.TimestampMs == 0 {
+		ev.TimestampMs = time.Now().UnixMilli()
+	}
+	// Never include proxyPassword in broadcast push events.
+	if ev.Status != nil {
+		sanitized := *ev.Status
+		sanitized.ProxyPassword = ""
+		ev.Status = &sanitized
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			e.cfg.Logf("recovered panic in EventHandler: %v", r)
+		}
+	}()
+	handler(ev)
+}
+
+func (e *Engine) handleNodeUpdate(info NodeInfo) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	authChanged := info.AuthURL != "" && info.AuthURL != e.lastAuthEvent
+	if info.AuthURL != "" {
+		e.lastAuthURL = info.AuthURL
+		e.lastAuthEvent = info.AuthURL
+	} else {
+		e.lastAuthURL = ""
+	}
+	snap := e.statusLocked()
+	e.mu.Unlock()
+
+	if authChanged {
+		e.emitEvent(Event{
+			Type:    EventAuthURL,
+			AuthURL: info.AuthURL,
+			Status:  &snap,
+		})
+	}
+	if len(info.Peers) > 0 {
+		e.emitEvent(Event{
+			Type:   EventPeersUpdated,
+			Peers:  info.Peers,
+			Status: &snap,
+		})
+	}
+	if len(info.Health) > 0 {
+		e.emitEvent(Event{
+			Type:   EventHealthChanged,
+			Health: info.Health,
+			Status: &snap,
+		})
+	}
+}
+
+func (e *Engine) authFailPenalty() {
+	select {
+	case <-time.After(100 * time.Millisecond):
+	case <-e.engineCtx.Done():
+	}
 }
 
 func (e *Engine) proxyCreds() (user, pass, realm string) {
@@ -333,6 +411,7 @@ func (e *Engine) Pause() StatusSnapshot {
 	e.node = nil
 	e.nodeReady = false
 	httpSrv, httpLn, socksLn := e.detachProxiesLocked()
+	fwds := e.detachForwardsLocked()
 	snap := e.statusLocked()
 	e.mu.Unlock()
 
@@ -342,11 +421,15 @@ func (e *Engine) Pause() StatusSnapshot {
 	if e.httpTransport != nil {
 		e.httpTransport.CloseIdleConnections()
 	}
+	for _, pf := range fwds {
+		_ = pf.ln.Close()
+	}
 	e.shutdownDetachedProxies(httpSrv, httpLn, socksLn)
 	e.closeAllActiveConns()
 	if oldNode != nil {
 		_ = oldNode.Close()
 	}
+	e.emitEvent(Event{Type: EventStateChanged, Status: &snap})
 	return snap
 }
 
@@ -433,12 +516,18 @@ func (e *Engine) Close() error {
 	e.paused = false
 	e.state = StateStopped
 	e.cfg.AuthKey = ""
+	for i := range e.cfg.stateEncryptionKey {
+		e.cfg.stateEncryptionKey[i] = 0
+	}
+	e.cfg.stateEncryptionKey = nil
 	startCancel := e.nodeStartCancel
 	waitCh := e.nodeStarting
 	node := e.node
 	e.node = nil
 	e.nodeReady = false
 	httpSrv, httpLn, socksLn := e.detachProxiesLocked()
+	fwds := e.detachForwardsLocked()
+	snap := e.statusLocked()
 	e.mu.Unlock()
 
 	if startCancel != nil {
@@ -448,6 +537,9 @@ func (e *Engine) Close() error {
 
 	if e.httpTransport != nil {
 		e.httpTransport.CloseIdleConnections()
+	}
+	for _, pf := range fwds {
+		_ = pf.ln.Close()
 	}
 	e.shutdownDetachedProxies(httpSrv, httpLn, socksLn)
 	e.closeAllActiveConns()
@@ -460,6 +552,7 @@ func (e *Engine) Close() error {
 		nodeErr = node.Close()
 	}
 	e.wg.Wait()
+	e.emitEvent(Event{Type: EventStateChanged, Status: &snap})
 	return nodeErr
 }
 
@@ -528,15 +621,22 @@ func (e *Engine) ensureNodeReady(ctx context.Context) error {
 		e.lastError = ""
 		e.lastAuthURL = ""
 		opts := NodeOptions{
-			StateDir:   e.cfg.StateDir,
-			Hostname:   e.cfg.Hostname,
-			AuthKey:    e.cfg.AuthKey,
-			ControlURL: e.cfg.ControlURL,
-			Ephemeral:  e.cfg.Ephemeral,
-			Logf:       e.cfg.Logf,
+			StateDir:               e.cfg.StateDir,
+			Hostname:               e.cfg.Hostname,
+			AuthKey:                e.cfg.AuthKey,
+			ControlURL:             e.cfg.ControlURL,
+			Ephemeral:              e.cfg.Ephemeral,
+			ExitNode:               e.cfg.ExitNode,
+			ExitNodeAllowLANAccess: e.cfg.ExitNodeAllowLANAccess,
+			StateEncryptionKey:     append([]byte(nil), e.cfg.stateEncryptionKey...),
+			Logf:                   e.cfg.Logf,
+			OnUpdate:               e.handleNodeUpdate,
 		}
 		factory := e.cfg.NodeFactory
+		connectingSnap := e.statusLocked()
 		e.mu.Unlock()
+
+		e.emitEvent(Event{Type: EventStateChanged, Status: &connectingSnap})
 
 		// Run node startup in its own goroutine decoupled from the caller's ctx
 		// so one cancelled HTTP request cannot poison a shared startup.
@@ -589,8 +689,11 @@ func (e *Engine) ensureNodeReady(ctx context.Context) error {
 			e.nodeStartErr = finalErr
 			e.nodeStarting = nil
 			e.nodeStartCancel = nil
+			finalSnap := e.statusLocked()
 			close(waitCh)
 			e.mu.Unlock()
+
+			e.emitEvent(Event{Type: EventStateChanged, Status: &finalSnap})
 
 			// Always close abandoned nodes outside e.mu (tsnet.Server.Close can block 5s+).
 			if abandonedNode != nil {

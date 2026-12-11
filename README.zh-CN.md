@@ -43,9 +43,10 @@ HarmonyOS NEXT 应用（ArkTS / Stage 模型，API 12+）
 ### 核心特性
 
 - **零系统 VPN 权限**：仅需 `ohos.permission.INTERNET` 与 `ohos.permission.GET_NETWORK_INFO`（已在 `@tsnet/ohos` HAR 清单中声明），与系统 VPN 完美共存。
-- **极致瘦身与安全加固**：纯 C11 N-API 桥接（彻底去除 1.2 MB `libc++_shared.so`、无 `_Unwind_*` 导出污染、无宿主机 `DT_RUNPATH` 泄漏）；默认开启 `ts_omit_logtail`（不向 `log.tailscale.com` 外发日志）及桌面/服务端裁剪标签；启用 Full RELRO / NX / Stack Protector 与移动端 `GOMEMLIMIT`/`GOGC` 收敛。
-- **纵深防御本地代理**：严格绑定 `127.0.0.1:0`，192-bit 随机密码 + 每次启动/恢复轮换随机 HTTP `realm`，常量时间比对，DNS 解析后拦截回环/保留网段/自代理递归 SSRF，完整 RFC 9110 Hop-by-Hop 头清理及连接并发限流与优雅关闭。
-- **确定性分流路由**：支持 `tailnet_only`（`*.ts.net`、当前 MagicDNS 后缀、`100.64.0.0/10`、`fd7a:115c:a1e0::/48`、`routeCidrs`、`routeSuffixes`、最长后缀优先的 `routeOverrides`）与 `all_traffic`。
+- **零冷启动开销与原生安全加固**：纯 C11 N-API 桥接（零 `libc++_shared.so`、无 `_Unwind_*` 导出污染、无宿主机 `DT_RUNPATH` 泄漏），首次调用时在后台独立线程按需懒加载 `dlopen("libtsnet_ohos.so")`，宿主 App 冷启动零负担；默认开启 `ts_omit_logtail` 与全套裁剪标签、Full RELRO / NX / Stack Protector 与 `GOMEMLIMIT=64MiB`。
+- **非侵入式数据面与实时事件流**：提供直连 `tsnet.fetch()`（零全局代理污染、零 407 回调样板）、`tsnet.openForward("host:port")`（一键映射 Tailnet TCP 端口供 `TCPSocket`/SSH/数据库/gRPC/C++ SDK 直连）及 `tsnet.onEvent()`（`WatchIPNBus` → N-API TSFN 实时推送 `auth_url`、`peers_updated` Direct/DERP 状态与健康告警）。
+- **HUKS 硬件加密与纵深防御**：内置 `HarmonyHuksKeyStore.deriveStateKeyBase64()` + Go AES-256-GCM `EncryptedFileStore`（私钥硬件绑定、异机不可解密）；公开广播的 `TsnetStatus` 剥离 `proxyPassword`；每次暂停/恢复轮换 192-bit 凭据与随机 HTTP `realm`，叠加 DNS 后回环/SSRF 拦截与认证失败限速。
+- **确定性分流路由与 Exit Node**：支持 `tailnet_only`（`*.ts.net`、当前 MagicDNS 后缀、`100.64.0.0/10`、`fd7a:115c:a1e0::/48`、`routeCidrs`、`routeSuffixes`、最长后缀 `routeOverrides`）、`all_traffic` 及 `exitNode` / `exitNodeAllowLanAccess`。
 - **支持 Headscale 与自定义 CA**：支持 `controlUrl`（默认强制 HTTPS）、`customRootCaPem` 与交互登录 `authUrl` 透出。
 
 ---
@@ -54,13 +55,15 @@ HarmonyOS NEXT 应用（ArkTS / Stage 模型，API 12+）
 
 | 协议 / 能力 | 支持状态 | 说明 |
 | --- | --- | --- |
+| 直连 `tsnet.fetch()`（HTTP/HTTPS/HTTP2） | ✅ 支持 | 零全局代理污染、零 407 鉴权样板代码 |
+| `tsnet.openForward("host:port")`（TCP/SSH/DB/gRPC/C++ SDK） | ✅ 支持 | 独占 `127.0.0.1:<port>` 本地端口映射，原生 `TCPSocket` 与任意三方 TCP 客户端零改造直连 |
 | `@kit.NetworkKit`（`http.createHttp`） | ✅ 支持 | 传入 `usingProxy: proxy.toHttpProxy() ?? true` |
 | `@kit.ArkWeb`（`Web` 组件 HTTPS/H5） | ✅ 支持 | 必须使用 `proxy.handleArkWebHttpAuth()` + `isBlockedLoopbackUrl()` |
-| `wss://` WebSocket（经 CONNECT） | ⚠️ 部分支持 | 需客户端支持带 Basic 鉴权的 HTTP 代理 |
-| `ws://` 明文 WebSocket / UDP / QUIC / HTTP3 | ❌ 暂不支持 | 当前本地代理仅支持 TCP CONNECT（暂未实现 SOCKS5 UDP ASSOCIATE） |
-| 原生 `TCPSocket` / `UDPSocket` / 三方 C++ SDK | ⚠️ 需显式配置 | 不受 `setAppHttpProxy` 影响，需自行指向本地 SOCKS5 / HTTP CONNECT 端点 |
-| Subnet Router 内网网段 | ✅ 支持 | 在 `TsnetStartOptions` 中配置 `routeCidrs` |
-| Exit Node 出口节点 | ❌ 暂未支持 | `all_traffic` 仅走 `tsnet` 拨号，未设置远端 Exit Node |
+| `wss://` WebSocket（经 CONNECT / `openForward`） | ⚠️ 部分支持 | 需客户端支持带鉴权代理，或直接走 `openForward` |
+| `ws://` 明文 WebSocket / UDP / QUIC / HTTP3 | ❌ 暂不支持 | 当前数据面仅支持 TCP（暂未实现 SOCKS5 UDP ASSOCIATE） |
+| Subnet Router 内网网段与 Exit Node | ✅ 支持 | 在 `TsnetStartOptions` 中配置 `routeCidrs`、`exitNode`、`exitNodeAllowLanAccess` |
+| 交互式 OAuth 登录与 Peer Direct/DERP 实时流 | ✅ 支持 | 通过 `tsnet.onEvent()` 接收 `auth_url`、`peers_updated`、`health_changed` |
+| HUKS 硬件加密 `tailscaled.state` | ✅ 支持 | 传入 `HarmonyHuksKeyStore.deriveStateKeyBase64()` 到 `stateEncryptionKeyBase64` |
 | `x86_64` OpenHarmony 模拟器 | ⚠️ 实验性 | `GOOS=android` amd64 TLS 槽位假设与 musl 存在差异，生产目标以真机 `arm64-v8a` 为准 |
 
 ---
@@ -139,7 +142,35 @@ export async function startTailnet(context: common.UIAbilityContext): Promise<vo
 }
 ```
 
-### 3. 配合 `http.createHttp()` 与 `ArkWeb` 使用（安全鉴权范式）
+### 3. 非侵入式数据面（`fetch` / `openForward`）、HUKS 加密与实时事件流
+
+```ts
+import { HarmonyHuksKeyStore } from '@tsnet/ohos';
+
+// 1. 通过鸿蒙 HUKS（TEE 硬件密钥库）派生 AES-256-GCM 状态加密密钥
+const stateKey = await HarmonyHuksKeyStore.deriveStateKeyBase64();
+await tsnet.start({
+  stateDir: appCtx.filesDir + '/tsnet',
+  hostname: 'my-harmony-app',
+  stateEncryptionKeyBase64: stateKey,
+});
+
+// 2. 订阅实时推送事件（交互式 OAuth 链接、Peer Direct/DERP 诊断、健康告警）
+tsnet.onEvent((ev) => {
+  if (ev.type === 'auth_url') console.info('请打开登录链接:', ev.authUrl);
+  if (ev.type === 'peers_updated') console.info('在线节点数:', ev.peers.length);
+});
+
+// 3. 直连 HTTP/HTTPS 请求（不污染全局 setAppHttpProxy，无需 407 回调）
+const res = await tsnet.fetch({ url: 'https://api.tailnet.ts.net/v1/health' });
+
+// 4. 本地 TCP 端口映射（零改造兼容 TCPSocket / SSH / 数据库 / gRPC / 三方 Native SDK）
+const fwd = await tsnet.openForward('postgres.tailnet.ts.net:5432');
+// 直接连接 fwd.localHost : fwd.localPort
+await fwd.close();
+```
+
+### 4. 配合 `http.createHttp()` 与 `ArkWeb` 使用（安全鉴权范式）
 
 - **`@kit.NetworkKit`（`http.createHttp`）**：在 `HttpRequestOptions` 中传入 `usingProxy: proxy.toHttpProxy() ?? true`（未连接时回退系统代理）。
 - **`@kit.ArkWeb`（`Web` 组件）**：**严禁**使用 `event.host === '127.0.0.1' || event.realm === ...` 宽泛匹配（容易被恶意网页 401 伪造 Realm 窃取代理凭据）。请始终调用 SDK 内置的 `proxy.handleArkWebHttpAuth(...)`（同时校验 `host` 与每次启动随机 `realm`）并配合 `onLoadIntercept` 拦截回环地址访问：

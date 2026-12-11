@@ -37,7 +37,12 @@ var hopByHopHeaders = []string{
 func (e *Engine) connectHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, realm := e.proxyCreds()
-		if !verifyBasicAuth(r.Header.Get("Proxy-Authorization"), user, pass) {
+		authHeader := r.Header.Get("Proxy-Authorization")
+		if !verifyBasicAuth(authHeader, user, pass) {
+			// Apply a brief delay only when credentials were supplied and wrong (not on initial 407 challenge).
+			if authHeader != "" {
+				e.authFailPenalty()
+			}
 			w.Header().Set("Proxy-Authenticate", fmt.Sprintf(`Basic realm="%s"`, realm))
 			w.Header().Set("Connection", "close")
 			http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)

@@ -5,10 +5,14 @@
     tsnet_notify_network_change;
     tsnet_pause;
     tsnet_resume;
+    tsnet_fetch;
+    tsnet_open_forward;
+    tsnet_close_forward;
     tsnet_clear_state;
     tsnet_clear_state_dir;
     tsnet_stop;
     tsnet_free_string;
+    tsnet_set_event_callback;
   local:
     *;
 };

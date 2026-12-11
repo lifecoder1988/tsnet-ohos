@@ -98,6 +98,9 @@ type controller struct {
 	// Optional test override for engine.Config.NodeFactory.
 	defaultNodeFactory func(engine.NodeOptions) (engine.Node, error)
 
+	eventMu   sync.RWMutex
+	eventSink func(eventJSON string)
+
 	opMu sync.Mutex
 
 	mu          sync.Mutex
@@ -112,6 +115,26 @@ func newController(initFn func(), logf func(string, ...any)) *controller {
 		initFn: initFn,
 		logf:   logf,
 	}
+}
+
+func (c *controller) SetEventSink(fn func(eventJSON string)) {
+	c.eventMu.Lock()
+	c.eventSink = fn
+	c.eventMu.Unlock()
+}
+
+func (c *controller) dispatchEvent(ev engine.Event) {
+	c.eventMu.RLock()
+	sink := c.eventSink
+	c.eventMu.RUnlock()
+	if sink == nil {
+		return
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	sink(string(raw))
 }
 
 func (c *controller) ensureInit() {
@@ -153,8 +176,6 @@ func (c *controller) Start(cfgJSON string) (ret string) {
 
 	c.ensureInit()
 
-	// Cancel any in-flight start before acquiring opMu so a queued Start or Stop
-	// does not wait up to 45s behind a superseded startup attempt.
 	c.mu.Lock()
 	c.generation++
 	myGen := c.generation
@@ -175,7 +196,6 @@ func (c *controller) Start(cfgJSON string) (ret string) {
 	c.active = nil
 	c.mu.Unlock()
 
-	// Always close the previous engine BEFORE opening StateDir with a new engine.
 	if old != nil {
 		_ = old.Close()
 	}
@@ -188,6 +208,9 @@ func (c *controller) Start(cfgJSON string) (ret string) {
 		cfg.Logf = func(format string, args ...any) {
 			c.logf("%s", redactSensitiveText(fmt.Sprintf(format, args...)))
 		}
+	}
+	if cfg.EventHandler == nil {
+		cfg.EventHandler = c.dispatchEvent
 	}
 	if cfg.NodeFactory == nil && c.defaultNodeFactory != nil {
 		cfg.NodeFactory = c.defaultNodeFactory
@@ -283,6 +306,63 @@ func (c *controller) Resume() (ret string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return marshalEnvelope(eng.Resume(ctx), "", nil)
+}
+
+func (c *controller) Fetch(reqJSON string) (ret string) {
+	defer recoverDispatch("tsnet_fetch", c.logf, &ret)
+
+	if len(reqJSON) == 0 {
+		return marshalEnvelope(nil, errCodeInvalidArgument, errors.New("fetch request JSON is required"))
+	}
+	if len(reqJSON) > maxConfigJSONBytes {
+		return marshalEnvelope(nil, errCodeInvalidArgument, errors.New("fetch request JSON exceeds maximum size"))
+	}
+	eng, err := c.currentEngine()
+	if err != nil {
+		return marshalEnvelope(nil, errCodeNotStarted, err)
+	}
+	var req engine.FetchRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return marshalEnvelope(nil, errCodeInvalidArgument, fmt.Errorf("invalid fetch request JSON: %w", err))
+	}
+	resp, err := eng.Fetch(context.Background(), req)
+	if err != nil {
+		return marshalEnvelope(nil, classifyErrorCode(err), err)
+	}
+	return marshalEnvelope(resp, "", nil)
+}
+
+func (c *controller) OpenForward(targetAddr string) (ret string) {
+	defer recoverDispatch("tsnet_open_forward", c.logf, &ret)
+
+	if strings.TrimSpace(targetAddr) == "" {
+		return marshalEnvelope(nil, errCodeInvalidArgument, errors.New("targetAddr is required"))
+	}
+	eng, err := c.currentEngine()
+	if err != nil {
+		return marshalEnvelope(nil, errCodeNotStarted, err)
+	}
+	info, err := eng.OpenForward(targetAddr)
+	if err != nil {
+		return marshalEnvelope(nil, classifyErrorCode(err), err)
+	}
+	return marshalEnvelope(info, "", nil)
+}
+
+func (c *controller) CloseForward(forwardID string) (ret string) {
+	defer recoverDispatch("tsnet_close_forward", c.logf, &ret)
+
+	if strings.TrimSpace(forwardID) == "" {
+		return marshalEnvelope(nil, errCodeInvalidArgument, errors.New("forwardId is required"))
+	}
+	eng, err := c.currentEngine()
+	if err != nil {
+		return marshalEnvelope(nil, errCodeNotStarted, err)
+	}
+	if err := eng.CloseForward(forwardID); err != nil {
+		return marshalEnvelope(nil, classifyErrorCode(err), err)
+	}
+	return marshalEnvelope(eng.Status(), "", nil)
 }
 
 func (c *controller) ClearState(stateDir string) (ret string) {

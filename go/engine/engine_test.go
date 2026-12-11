@@ -2,7 +2,9 @@ package engine
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -18,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tailscale.com/ipn"
 )
 
 type fakeNode struct {
@@ -387,4 +391,186 @@ func TestEngineClearStateWaitsForStartupAndCleansDirs(t *testing.T) {
 		t.Fatalf("expected tsnet state dir removed, statErr=%v", statErr)
 	}
 	<-startDone
+}
+
+func TestEncryptedFileStoreRoundTripAndMigration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tailscaled.state")
+
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	wrongKey := make([]byte, 32)
+	copy(wrongKey, key)
+	wrongKey[0] ^= 0xff
+
+	store, err := NewEncryptedFileStore(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadState("missing"); !errors.Is(err, ipn.ErrStateNotExist) {
+		t.Fatalf("expected ErrStateNotExist, got %v", err)
+	}
+	secretPayload := []byte(`{"privateKey":"wireguard-super-secret-value"}`)
+	if err := store.WriteState(ipn.MachineKeyStateKey, secretPayload); err != nil {
+		t.Fatal(err)
+	}
+
+	rawOnDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(rawOnDisk, encryptedStateMagic) {
+		t.Fatalf("expected encrypted magic header on disk")
+	}
+	if bytes.Contains(rawOnDisk, []byte("wireguard-super-secret-value")) {
+		t.Fatalf("plaintext secret leaked to encrypted state file on disk")
+	}
+
+	// Wrong key must fail decryption.
+	if _, err := NewEncryptedFileStore(path, wrongKey); err == nil {
+		t.Fatalf("expected error opening encrypted state with wrong key")
+	}
+
+	// Correct key reads back identical payload, and nil write deletes state.
+	reopened, err := NewEncryptedFileStore(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := reopened.ReadState(ipn.MachineKeyStateKey)
+	if err != nil || !bytes.Equal(got, secretPayload) {
+		t.Fatalf("decrypted state mismatch: got %q, err=%v", string(got), err)
+	}
+	if err := reopened.WriteState(ipn.MachineKeyStateKey, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.ReadState(ipn.MachineKeyStateKey); !errors.Is(err, ipn.ErrStateNotExist) {
+		t.Fatalf("expected deleted state to return ErrStateNotExist, got %v", err)
+	}
+
+	// Transparent legacy plaintext migration.
+	legacyPath := filepath.Join(dir, "legacy.state")
+	if err := os.WriteFile(legacyPath, []byte(`{"_machinekey":"c2VjcmV0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := NewEncryptedFileStore(legacyPath, key)
+	if err != nil {
+		t.Fatalf("legacy plaintext open failed: %v", err)
+	}
+	legacyVal, err := migrated.ReadState(ipn.MachineKeyStateKey)
+	if err != nil || string(legacyVal) != "secret" {
+		t.Fatalf("unexpected legacy value: %q (err=%v)", string(legacyVal), err)
+	}
+}
+
+func TestEngineFetchPortForwardAndPushEvents(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("X-Echo-Method", r.Method)
+		_, _ = w.Write([]byte("echo:" + string(body)))
+	}))
+	t.Cleanup(backend.Close)
+	backendAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	var eventsMu sync.Mutex
+	var events []Event
+	var onUpdateCb func(NodeInfo)
+
+	node := &fakeNode{targetLn: backendAddr}
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+
+	eng, err := New(Config{
+		StateDir:                 t.TempDir(),
+		Hostname:                 "v05-node",
+		StateEncryptionKeyBase64: base64.StdEncoding.EncodeToString(key),
+		EventHandler: func(ev Event) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		},
+		NodeFactory: func(opts NodeOptions) (Node, error) {
+			if len(opts.StateEncryptionKey) != 32 {
+				t.Errorf("expected 32-byte StateEncryptionKey, got %d", len(opts.StateEncryptionKey))
+			}
+			onUpdateCb = opts.OnUpdate
+			return node, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	if _, err := eng.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	// 1. Direct non-invasive Fetch (no proxy configuration needed).
+	fResp, err := eng.Fetch(context.Background(), FetchRequest{
+		Method:   "POST",
+		URL:      "http://api.example.ts.net/v1/echo",
+		BodyText: "hello-fetch",
+	})
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if fResp.StatusCode != 200 || fResp.BodyText != "echo:hello-fetch" || fResp.Headers["X-Echo-Method"] != "POST" {
+		t.Fatalf("unexpected Fetch response: %+v", fResp)
+	}
+
+	// 2. OpenForward local loopback TCP port -> Tailnet backend without any proxy handshake.
+	fwd, err := eng.OpenForward("db.example.ts.net:80")
+	if err != nil {
+		t.Fatalf("OpenForward failed: %v", err)
+	}
+	if fwd.LocalPort <= 0 || fwd.LocalHost != "127.0.0.1" {
+		t.Fatalf("unexpected ForwardInfo: %+v", fwd)
+	}
+	directClient := &http.Client{Timeout: 5 * time.Second}
+	res, err := directClient.Post("http://"+fwd.LocalAddr+"/fwd", "text/plain", strings.NewReader("via-forward"))
+	if err != nil {
+		t.Fatalf("request via OpenForward failed: %v", err)
+	}
+	resBytes, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if string(resBytes) != "echo:via-forward" {
+		t.Fatalf("unexpected OpenForward body: %q", string(resBytes))
+	}
+	if err := eng.CloseForward(fwd.ID); err != nil {
+		t.Fatalf("CloseForward failed: %v", err)
+	}
+
+	// 3. Push events: AuthURL + Peers + verify ProxyPassword is NEVER leaked in pushed events.
+	if onUpdateCb == nil {
+		t.Fatalf("expected OnUpdate callback passed to NodeOptions")
+	}
+	onUpdateCb(NodeInfo{
+		AuthURL: "https://login.tailscale.com/a/demo123",
+		Peers: []PeerSummary{
+			{ID: "n1", Hostname: "nas", Online: true, Direct: true, TailnetIPs: []string{"100.64.0.9"}},
+		},
+		Health: []string{"derp-reconnecting"},
+	})
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	var sawAuth, sawPeers, sawHealth bool
+	for _, ev := range events {
+		if ev.Status != nil && ev.Status.ProxyPassword != "" {
+			t.Fatalf("ProxyPassword leaked into push event: %+v", ev)
+		}
+		switch ev.Type {
+		case EventAuthURL:
+			sawAuth = ev.AuthURL == "https://login.tailscale.com/a/demo123"
+		case EventPeersUpdated:
+			sawPeers = len(ev.Peers) == 1 && ev.Peers[0].Direct
+		case EventHealthChanged:
+			sawHealth = len(ev.Health) == 1
+		}
+	}
+	if !sawAuth || !sawPeers || !sawHealth {
+		t.Fatalf("missing expected push events: auth=%v peers=%v health=%v", sawAuth, sawPeers, sawHealth)
+	}
 }

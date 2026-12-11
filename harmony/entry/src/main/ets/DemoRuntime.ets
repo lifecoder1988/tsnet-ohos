@@ -59,15 +59,11 @@ export class DemoRuntime {
   static onBackground(): void {
     const client = DemoRuntime.clientInstance;
     if (client) {
-      // Wait 20s before pausing so brief app switches (copying auth keys or
-      // browser OAuth) keep tunnels alive without cold-restarting tsnet.
       client.schedulePause(BACKGROUND_PAUSE_GRACE_MS);
     }
   }
 
   static async dispose(): Promise<void> {
-    // Capture and clear static references synchronously before awaiting stop()
-    // so rapid Ability recreation cannot race with an in-flight disposal.
     const proxy = DemoRuntime.proxyInstance;
     const client = DemoRuntime.clientInstance;
     DemoRuntime.proxyInstance = null;
@@ -78,9 +74,9 @@ export class DemoRuntime {
     }
     if (client) {
       try {
-        await client.stop();
+        await client.dispose();
       } catch (e) {
-        hilog.warn(LOG_DOMAIN, LOG_TAG, 'dispose stop failed: %{public}s', formatTsnetError(e as Object));
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'dispose failed: %{public}s', formatTsnetError(e as Object));
       }
     }
   }

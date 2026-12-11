@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -40,6 +41,16 @@ const (
 	StateError      State = "error"
 )
 
+// EventType identifies push events emitted from the engine to native/ArkTS observers.
+type EventType string
+
+const (
+	EventStateChanged  EventType = "state_changed"
+	EventAuthURL       EventType = "auth_url"
+	EventPeersUpdated  EventType = "peers_updated"
+	EventHealthChanged EventType = "health_changed"
+)
+
 const (
 	DefaultProxyUsername = "tsnet"
 	DefaultDialTimeout   = 15 * time.Second
@@ -59,21 +70,50 @@ var (
 // DialFunc dials a network address with context cancellation.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
-// NodeOptions configures an underlying tsnet node.
-type NodeOptions struct {
-	StateDir   string
-	Hostname   string
-	AuthKey    string
-	ControlURL string
-	Ephemeral  bool
-	Logf       func(format string, args ...any)
+// PeerSummary exposes concise real-time peer connectivity & Direct/DERP diagnostics.
+type PeerSummary struct {
+	ID         string   `json:"id"`
+	Hostname   string   `json:"hostname"`
+	DNSName    string   `json:"dnsName,omitempty"`
+	TailnetIPs []string `json:"tailnetIps,omitempty"`
+	Online     bool     `json:"online"`
+	Direct     bool     `json:"direct"`
+	Relay      string   `json:"relay,omitempty"`
+	ExitNode   bool     `json:"exitNode,omitempty"`
 }
 
-// NodeInfo describes live Tailscale identity information after Up() or IPN updates.
+// Event is pushed asynchronously over the native event callback whenever the
+// node state, interactive AuthURL, peer connectivity, or health warnings change.
+type Event struct {
+	Type        EventType       `json:"type"`
+	TimestampMs int64           `json:"timestampMs"`
+	Status      *StatusSnapshot `json:"status,omitempty"`
+	AuthURL     string          `json:"authUrl,omitempty"`
+	Peers       []PeerSummary   `json:"peers,omitempty"`
+	Health      []string        `json:"health,omitempty"`
+}
+
+// NodeOptions configures an underlying tsnet node.
+type NodeOptions struct {
+	StateDir               string
+	Hostname               string
+	AuthKey                string
+	ControlURL             string
+	Ephemeral              bool
+	ExitNode               string
+	ExitNodeAllowLANAccess bool
+	StateEncryptionKey     []byte
+	Logf                   func(format string, args ...any)
+	OnUpdate               func(info NodeInfo)
+}
+
+// NodeInfo describes live Tailscale identity and diagnostics from Up() / IPN Bus.
 type NodeInfo struct {
 	TailnetIPs     []string
 	MagicDNSSuffix string
 	AuthURL        string
+	Peers          []PeerSummary
+	Health         []string
 }
 
 // Node abstracts tailscale.com/tsnet.Server for deterministic testing.
@@ -92,49 +132,57 @@ type routeOverrideRule struct {
 
 // Config configures the embedded HarmonyOS tsnet engine.
 type Config struct {
-	StateDir                string            `json:"stateDir"`
-	Hostname                string            `json:"hostname"`
-	AuthKey                 string            `json:"authKey,omitempty"`
-	ControlURL              string            `json:"controlUrl,omitempty"`
-	Ephemeral               bool              `json:"ephemeral,omitempty"`
-	RouteMode               RouteMode         `json:"routeMode,omitempty"`
-	RouteSuffixes           []string          `json:"routeSuffixes,omitempty"`
-	RouteCIDRs              []string          `json:"routeCidrs,omitempty"`
-	RouteOverrides          map[string]string `json:"routeOverrides,omitempty"`
-	EnableSocks5            *bool             `json:"enableSocks5,omitempty"`
-	StartTimeoutMs          int               `json:"startTimeoutMs,omitempty"`
-	DialTimeoutMs           int               `json:"dialTimeoutMs,omitempty"`
-	MaxConnections          int               `json:"maxConnections,omitempty"`
-	CustomRootCAPEM         string            `json:"customRootCaPem,omitempty"`
-	AllowInsecureControlURL bool              `json:"allowInsecureControlUrl,omitempty"`
+	StateDir                 string            `json:"stateDir"`
+	Hostname                 string            `json:"hostname"`
+	AuthKey                  string            `json:"authKey,omitempty"`
+	ControlURL               string            `json:"controlUrl,omitempty"`
+	Ephemeral                bool              `json:"ephemeral,omitempty"`
+	ExitNode                 string            `json:"exitNode,omitempty"`
+	ExitNodeAllowLANAccess   bool              `json:"exitNodeAllowLanAccess,omitempty"`
+	StateEncryptionKeyBase64 string            `json:"stateEncryptionKeyBase64,omitempty"`
+	RouteMode                RouteMode         `json:"routeMode,omitempty"`
+	RouteSuffixes            []string          `json:"routeSuffixes,omitempty"`
+	RouteCIDRs               []string          `json:"routeCidrs,omitempty"`
+	RouteOverrides           map[string]string `json:"routeOverrides,omitempty"`
+	EnableSocks5             *bool             `json:"enableSocks5,omitempty"`
+	StartTimeoutMs           int               `json:"startTimeoutMs,omitempty"`
+	DialTimeoutMs            int               `json:"dialTimeoutMs,omitempty"`
+	MaxConnections           int               `json:"maxConnections,omitempty"`
+	CustomRootCAPEM          string            `json:"customRootCaPem,omitempty"`
+	AllowInsecureControlURL  bool              `json:"allowInsecureControlUrl,omitempty"`
 
 	StartTimeout        time.Duration                    `json:"-"`
 	DialTimeout         time.Duration                    `json:"-"`
 	IdleTimeout         time.Duration                    `json:"-"`
 	Logf                func(format string, args ...any) `json:"-"`
+	EventHandler        func(Event)                      `json:"-"`
 	DirectDialer        DialFunc                         `json:"-"`
 	NodeFactory         func(NodeOptions) (Node, error)  `json:"-"`
 	AllowLoopbackDirect bool                             `json:"-"`
 
-	// Precompiled deterministic routing tables built by normalized().
-	compiledOverrides []routeOverrideRule
-	compiledCIDRs     []netip.Prefix
+	// Precompiled deterministic routing tables & decoded encryption key built by normalized().
+	compiledOverrides  []routeOverrideRule
+	compiledCIDRs      []netip.Prefix
+	stateEncryptionKey []byte
 }
 
 // StatusSnapshot is the JSON-serializable state returned across the C/N-API boundary.
 type StatusSnapshot struct {
-	State           State    `json:"state"`
-	Hostname        string   `json:"hostname,omitempty"`
-	TailnetIP       string   `json:"tailnetIp,omitempty"`
-	TailnetIPs      []string `json:"tailnetIps,omitempty"`
-	MagicDNSSuffix  string   `json:"magicDnsSuffix,omitempty"`
-	AuthURL         string   `json:"authUrl,omitempty"`
-	HTTPProxyAddr   string   `json:"httpProxyAddr,omitempty"`
-	SOCKS5ProxyAddr string   `json:"socks5ProxyAddr,omitempty"`
-	ProxyUsername   string   `json:"proxyUsername,omitempty"`
-	ProxyPassword   string   `json:"proxyPassword,omitempty"`
-	ProxyRealm      string   `json:"proxyRealm,omitempty"`
-	LastError       string   `json:"lastError,omitempty"`
+	State           State         `json:"state"`
+	Hostname        string        `json:"hostname,omitempty"`
+	TailnetIP       string        `json:"tailnetIp,omitempty"`
+	TailnetIPs      []string      `json:"tailnetIps,omitempty"`
+	MagicDNSSuffix  string        `json:"magicDnsSuffix,omitempty"`
+	AuthURL         string        `json:"authUrl,omitempty"`
+	Peers           []PeerSummary `json:"peers,omitempty"`
+	Health          []string      `json:"health,omitempty"`
+	Forwards        []ForwardInfo `json:"forwards,omitempty"`
+	HTTPProxyAddr   string        `json:"httpProxyAddr,omitempty"`
+	SOCKS5ProxyAddr string        `json:"socks5ProxyAddr,omitempty"`
+	ProxyUsername   string        `json:"proxyUsername,omitempty"`
+	ProxyPassword   string        `json:"proxyPassword,omitempty"`
+	ProxyRealm      string        `json:"proxyRealm,omitempty"`
+	LastError       string        `json:"lastError,omitempty"`
 }
 
 func (c Config) normalized() (Config, error) {
@@ -149,6 +197,7 @@ func (c Config) normalized() (Config, error) {
 		c.Hostname = "ohos-tsnet"
 	}
 	c.AuthKey = strings.TrimSpace(c.AuthKey)
+	c.ExitNode = strings.TrimSpace(c.ExitNode)
 	c.ControlURL = strings.TrimSpace(c.ControlURL)
 	if c.ControlURL != "" {
 		u, parseErr := url.Parse(c.ControlURL)
@@ -167,6 +216,19 @@ func (c Config) normalized() (Config, error) {
 		default:
 			return Config{}, fmt.Errorf("unsupported controlUrl scheme %q", u.Scheme)
 		}
+	}
+
+	if keyB64 := strings.TrimSpace(c.StateEncryptionKeyBase64); keyB64 != "" {
+		rawKey, decErr := base64.StdEncoding.DecodeString(keyB64)
+		if decErr != nil {
+			return Config{}, fmt.Errorf("invalid stateEncryptionKeyBase64: %w", decErr)
+		}
+		if len(rawKey) != 32 {
+			return Config{}, fmt.Errorf("stateEncryptionKeyBase64 must decode to 32 bytes (AES-256), got %d", len(rawKey))
+		}
+		c.stateEncryptionKey = rawKey
+		// Scrub base64 string immediately once decoded.
+		c.StateEncryptionKeyBase64 = ""
 	}
 
 	switch c.RouteMode {
@@ -216,7 +278,6 @@ func (c Config) normalized() (Config, error) {
 			cleanedOverrides[nk] = nv
 			rules = append(rules, routeOverrideRule{pattern: nk, dest: nv})
 		}
-		// Deterministic longest-suffix-first ordering (ties broken lexicographically).
 		sort.Slice(rules, func(i, j int) bool {
 			if len(rules[i].pattern) != len(rules[j].pattern) {
 				return len(rules[i].pattern) > len(rules[j].pattern)
@@ -277,7 +338,6 @@ func (c Config) ResolveRouteWithSuffix(targetAddr, magicDNSSuffix string) (useTa
 		return false, targetAddr
 	}
 
-	// Deterministic exact or longest-suffix override (e.g. "app.internal" -> "100.64.0.10:443").
 	for _, rule := range c.compiledOverrides {
 		if host == rule.pattern || strings.HasSuffix(host, "."+rule.pattern) {
 			return true, rule.dest
