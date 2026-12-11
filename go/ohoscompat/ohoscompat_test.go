@@ -17,23 +17,39 @@ import (
 	"time"
 )
 
-func TestOhosInterfacesFallbackWhenNetlinkDenied(t *testing.T) {
+func setTestHooks(t *testing.T, sysFn func() ([]net.Interface, error), probeFn func(string, ...string) (netip.Addr, bool)) {
+	t.Helper()
+	hooksMu.Lock()
 	origIfs := systemInterfacesFn
 	origProbe := outboundProbeFn
+	if sysFn != nil {
+		systemInterfacesFn = sysFn
+	}
+	if probeFn != nil {
+		outboundProbeFn = probeFn
+	}
+	hooksMu.Unlock()
+
 	t.Cleanup(func() {
+		hooksMu.Lock()
 		systemInterfacesFn = origIfs
 		outboundProbeFn = origProbe
+		hooksMu.Unlock()
 	})
+}
 
-	systemInterfacesFn = func() ([]net.Interface, error) {
-		return nil, errors.New("route ip+net: netlinkrib: permission denied")
-	}
-	outboundProbeFn = func(network string, _ ...string) (netip.Addr, bool) {
-		if network == "udp4" {
-			return netip.MustParseAddr("192.168.50.40"), true
-		}
-		return netip.Addr{}, false
-	}
+func TestOhosInterfacesFallbackWhenNetlinkDenied(t *testing.T) {
+	setTestHooks(t,
+		func() ([]net.Interface, error) {
+			return nil, errors.New("route ip+net: netlinkrib: permission denied")
+		},
+		func(network string, _ ...string) (netip.Addr, bool) {
+			if network == "udp4" {
+				return netip.MustParseAddr("192.168.50.40"), true
+			}
+			return netip.Addr{}, false
+		},
+	)
 
 	ifaces, err := ohosInterfaces()
 	if err != nil {
@@ -55,19 +71,14 @@ func TestOhosInterfacesFallbackWhenNetlinkDenied(t *testing.T) {
 }
 
 func TestOhosInterfacesFallbackOfflineStillReturnsLoopback(t *testing.T) {
-	origIfs := systemInterfacesFn
-	origProbe := outboundProbeFn
-	t.Cleanup(func() {
-		systemInterfacesFn = origIfs
-		outboundProbeFn = origProbe
-	})
-
-	systemInterfacesFn = func() ([]net.Interface, error) {
-		return nil, errors.New("permission denied")
-	}
-	outboundProbeFn = func(_ string, _ ...string) (netip.Addr, bool) {
-		return netip.Addr{}, false
-	}
+	setTestHooks(t,
+		func() ([]net.Interface, error) {
+			return nil, errors.New("permission denied")
+		},
+		func(_ string, _ ...string) (netip.Addr, bool) {
+			return netip.Addr{}, false
+		},
+	)
 
 	ifaces, err := ohosInterfaces()
 	if err != nil {
@@ -78,7 +89,48 @@ func TestOhosInterfacesFallbackOfflineStillReturnsLoopback(t *testing.T) {
 	}
 }
 
-func TestLoadSystemCertsAndPrepareSandboxEnv(t *testing.T) {
+func TestOhosInterfacesSuccessPathDoesNotFail(t *testing.T) {
+	setTestHooks(t,
+		func() ([]net.Interface, error) {
+			return []net.Interface{
+				{Index: 1, MTU: 1500, Name: "wlan0", Flags: net.FlagUp | net.FlagRunning},
+			}, nil
+		},
+		func(_ string, _ ...string) (netip.Addr, bool) {
+			return netip.Addr{}, false
+		},
+	)
+	ifaces, err := ohosInterfaces()
+	if err != nil {
+		t.Fatalf("ohosInterfaces failed: %v", err)
+	}
+	if len(ifaces) != 1 || ifaces[0].Name != "wlan0" {
+		t.Fatalf("unexpected interfaces: %+v", ifaces)
+	}
+}
+
+func TestValidateStateDir(t *testing.T) {
+	valid := filepath.Join(t.TempDir(), "tsnet-state")
+	got, err := ValidateStateDir(valid)
+	if err != nil || got != filepath.Clean(valid) {
+		t.Fatalf("expected valid path, got (%q, %v)", got, err)
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"relative/path",
+		t.TempDir() + "/../escape",
+		string(filepath.Separator),
+	}
+	for _, tc := range invalidCases {
+		if _, err := ValidateStateDir(tc); err == nil {
+			t.Errorf("ValidateStateDir(%q) expected error, got nil", tc)
+		}
+	}
+}
+
+func TestLoadSystemCertsIdempotentAndPrepareSandboxEnv(t *testing.T) {
 	dir := t.TempDir()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -107,9 +159,22 @@ func TestLoadSystemCertsAndPrepareSandboxEnv(t *testing.T) {
 	if !LoadSystemCerts(pemPath) {
 		t.Fatalf("expected LoadSystemCerts to load test certificate bundle")
 	}
+	// Calling LoadSystemCerts a second time must never panic.
+	if !LoadSystemCerts(pemPath) {
+		t.Fatalf("expected repeated LoadSystemCerts to remain idempotent")
+	}
+	if LoadSystemCerts(filepath.Join(dir, "missing.pem")) {
+		t.Fatalf("expected missing PEM to return false")
+	}
 	if got := os.Getenv("SSL_CERT_FILE"); got != pemPath {
 		t.Fatalf("expected SSL_CERT_FILE=%q, got %q", pemPath, got)
 	}
+
+	// Preserve process environment variables so PrepareSandboxEnv cannot leak across tests.
+	t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
+	t.Setenv("HOME", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", os.Getenv("XDG_CONFIG_HOME"))
+	t.Setenv("XDG_CACHE_HOME", os.Getenv("XDG_CACHE_HOME"))
 
 	stateDir := filepath.Join(dir, "state")
 	if err := PrepareSandboxEnv(stateDir); err != nil {

@@ -1,6 +1,7 @@
 export {
   TsnetState,
   TsnetRouteMode,
+  TsnetErrorCode,
   TsnetStartOptions,
   TsnetStatus,
   ProxyEndpoint,
@@ -8,6 +9,7 @@ export {
   TsnetNativeBridge,
   TsnetProxyApplier,
   TsnetError,
+  formatTsnetError,
   createInitialStatus,
   cloneStatus,
   parseHostPort,
@@ -17,4 +19,4 @@ export {
 
 export { TsnetClient } from './src/main/ets/TsnetClient';
 export { NativeTsnetBridge } from './src/main/ets/NativeBridge';
-export { HarmonyAppProxy } from './src/main/ets/HarmonyAppProxy';
+export { HarmonyAppProxy, HarmonyAppProxyOptions } from './src/main/ets/HarmonyAppProxy';

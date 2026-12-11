@@ -1,19 +1,44 @@
 package engine
 
 import (
+	"bufio"
 	"crypto/subtle"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"sync"
+	"time"
 )
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+// Hop-by-hop headers per RFC 9110 §7.6.1.
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
 
 func (e *Engine) connectHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !e.verifyProxyAuth(r.Header.Get("Proxy-Authorization")) {
-			w.Header().Set("Proxy-Authenticate", `Basic realm="tsnet-ohos"`)
+		user, pass, realm := e.proxyCreds()
+		if !verifyBasicAuth(r.Header.Get("Proxy-Authorization"), user, pass) {
+			w.Header().Set("Proxy-Authenticate", fmt.Sprintf(`Basic realm="%s"`, realm))
 			w.Header().Set("Connection", "close")
 			http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 			return
@@ -26,7 +51,7 @@ func (e *Engine) connectHandler() http.Handler {
 	})
 }
 
-func (e *Engine) verifyProxyAuth(header string) bool {
+func verifyBasicAuth(header, expectedUser, expectedPass string) bool {
 	const prefix = "Basic "
 	if !strings.HasPrefix(header, prefix) {
 		return false
@@ -39,12 +64,18 @@ func (e *Engine) verifyProxyAuth(header string) bool {
 	if !ok {
 		return false
 	}
-	userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(e.proxyUser)) == 1
-	passMatch := subtle.ConstantTimeCompare([]byte(pass), []byte(e.proxyPass)) == 1
+	userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(expectedUser)) == 1
+	passMatch := subtle.ConstantTimeCompare([]byte(pass), []byte(expectedPass)) == 1
 	return userMatch && passMatch
 }
 
 func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request) {
+	if !e.acquireConnSlot() {
+		http.Error(w, "proxy connection limit reached", http.StatusServiceUnavailable)
+		return
+	}
+	defer e.releaseConnSlot()
+
 	target := strings.TrimSpace(r.Host)
 	if target == "" && r.URL != nil {
 		target = strings.TrimSpace(r.URL.Host)
@@ -54,12 +85,13 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, _, err := net.SplitHostPort(target); err != nil {
-		target = net.JoinHostPort(target, "443")
+		target = net.JoinHostPort(strings.Trim(target, "[]"), "443")
 	}
 
 	upstream, err := e.Dial(r.Context(), "tcp", target)
 	if err != nil {
-		http.Error(w, "upstream dial failed: "+err.Error(), http.StatusBadGateway)
+		e.cfg.Logf("connect dial failed for %s: %v", target, err)
+		http.Error(w, "upstream connection failed", http.StatusBadGateway)
 		return
 	}
 
@@ -75,22 +107,22 @@ func (e *Engine) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+	proto := fmt.Sprintf("HTTP/%d.%d", r.ProtoMajor, r.ProtoMinor)
+	if r.ProtoMajor == 0 {
+		proto = "HTTP/1.1"
+	}
+	if _, err := io.WriteString(clientConn, proto+" 200 Connection Established\r\n\r\n"); err != nil {
 		_ = clientConn.Close()
 		_ = upstream.Close()
 		return
 	}
 
-	// Flush any bytes already buffered by net/http before copying raw streams.
+	var wrappedClient net.Conn = clientConn
 	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
-		if _, err := io.CopyN(upstream, bufRW.Reader, int64(bufRW.Reader.Buffered())); err != nil {
-			_ = clientConn.Close()
-			_ = upstream.Close()
-			return
-		}
+		wrappedClient = &bufferedConn{Conn: clientConn, reader: bufRW.Reader}
 	}
 
-	relayBiDirectional(clientConn, upstream)
+	e.relayTracked(wrappedClient, upstream)
 }
 
 func (e *Engine) handlePlainHTTPProxy(w http.ResponseWriter, r *http.Request) {
@@ -98,40 +130,185 @@ func (e *Engine) handlePlainHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "plain proxy requires absolute URL", http.StatusBadRequest)
 		return
 	}
+	scheme := strings.ToLower(r.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		http.Error(w, "unsupported proxy URL scheme", http.StatusBadRequest)
+		return
+	}
+
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
-	outReq.Header.Del("Proxy-Authorization")
-	outReq.Header.Del("Proxy-Connection")
+	stripHopByHopHeaders(outReq.Header)
 
 	resp, err := e.httpTransport.RoundTrip(outReq)
 	if err != nil {
-		http.Error(w, "proxy request failed: "+err.Error(), http.StatusBadGateway)
+		e.cfg.Logf("plain http proxy failed for %s: %v", r.URL.Host, err)
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
-	for k, vals := range resp.Header {
-		for _, v := range vals {
-			w.Header().Add(k, v)
+	stripHopByHopHeaders(resp.Header)
+	copyHeaders(w.Header(), resp.Header)
+
+	// Announce trailers if present.
+	if len(resp.Trailer) > 0 {
+		trailerKeys := make([]string, 0, len(resp.Trailer))
+		for k := range resp.Trailer {
+			trailerKeys = append(trailerKeys, k)
 		}
+		w.Header().Set("Trailer", strings.Join(trailerKeys, ", "))
 	}
+
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		copyWithFlush(w, resp.Body, flusher)
+	} else {
+		bufPtr := relayBufPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
+		relayBufPool.Put(bufPtr)
+	}
+
+	if len(resp.Trailer) > 0 {
+		copyHeaders(w.Header(), resp.Trailer)
+	}
 }
 
-func relayBiDirectional(a, b net.Conn) {
+func stripHopByHopHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if trimmed := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(field)); trimmed != "" {
+				h.Del(trimmed)
+			}
+		}
+	}
+	for _, name := range hopByHopHeaders {
+		h.Del(name)
+	}
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func copyWithFlush(w io.Writer, r io.Reader, flusher http.Flusher) {
+	bufPtr := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(bufPtr)
+	buf := *bufPtr
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (e *Engine) relayTracked(a, b net.Conn) {
+	idle := e.cfg.IdleTimeout
+	ca := newIdleConn(a, idle)
+	cb := newIdleConn(b, idle)
+	e.trackConn(ca)
+	e.trackConn(cb)
+	defer func() {
+		e.untrackConn(ca)
+		e.untrackConn(cb)
+		_ = ca.Close()
+		_ = cb.Close()
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	pipe := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		defer func() {
+			if r := recover(); r != nil {
+				e.cfg.Logf("recovered panic in relay pipe: %v", r)
+				_ = dst.Close()
+				_ = src.Close()
+			}
+		}()
+
+		bufPtr := relayBufPool.Get().(*[]byte)
+		_, err := io.CopyBuffer(dst, src, *bufPtr)
+		relayBufPool.Put(bufPtr)
+
+		if err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+			// Prevent a half-closed peer from pinning the reverse copy forever.
+			_ = dst.SetReadDeadline(time.Now().Add(10 * time.Second))
+		} else {
+			_ = dst.Close()
 		}
 	}
-	go pipe(a, b)
-	go pipe(b, a)
+	go pipe(ca, cb)
+	go pipe(cb, ca)
 	wg.Wait()
-	_ = a.Close()
-	_ = b.Close()
+}
+
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	if b.reader != nil && b.reader.Buffered() > 0 {
+		return b.reader.Read(p)
+	}
+	return b.Conn.Read(p)
+}
+
+func (b *bufferedConn) CloseWrite() error {
+	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+type idleConn struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func newIdleConn(c net.Conn, timeout time.Duration) *idleConn {
+	return &idleConn{Conn: c, timeout: timeout}
+}
+
+func (ic *idleConn) Read(p []byte) (int, error) {
+	if ic.timeout > 0 {
+		_ = ic.Conn.SetReadDeadline(time.Now().Add(ic.timeout))
+	}
+	return ic.Conn.Read(p)
+}
+
+func (ic *idleConn) Write(p []byte) (int, error) {
+	if ic.timeout > 0 {
+		_ = ic.Conn.SetWriteDeadline(time.Now().Add(ic.timeout))
+	}
+	return ic.Conn.Write(p)
+}
+
+func (ic *idleConn) CloseWrite() error {
+	if cw, ok := ic.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }

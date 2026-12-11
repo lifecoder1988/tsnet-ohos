@@ -3,7 +3,7 @@
   buildOption: {
     externalNativeOptions: {
       path: './src/main/cpp/CMakeLists.txt',
-      arguments: '',
+      arguments: '-DOHOS_STL=none',
       cppFlags: '',
       abiFilters: ['arm64-v8a', 'x86_64'],
     },
@@ -13,14 +13,19 @@
       name: 'release',
       externalNativeOptions: {
         path: './src/main/cpp/CMakeLists.txt',
-        arguments: '',
+        arguments: '-DOHOS_STL=none',
         cppFlags: '',
         abiFilters: ['arm64-v8a'],
+      },
+      nativeLib: {
+        filter: {
+          excludes: ['**/x86_64/*.so', '**/libc++_shared.so'],
+        },
       },
       arkOptions: {
         obfuscation: {
           ruleOptions: {
-            enable: true,
+            enable: false,
             files: ['./obfuscation-rules.txt'],
           },
           consumerFiles: ['./consumer-rules.txt'],

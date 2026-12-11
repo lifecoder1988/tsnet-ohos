@@ -1,64 +1,88 @@
 # tsnet-ohos
 
-**Embed official Tailscale (`tsnet`) directly inside HarmonyOS NEXT (OpenHarmony) applications — zero system VPN privileges, zero Go compiler forks, direct WireGuard P2P over Wi-Fi & 5G.**
+[![CI](https://github.com/lifecoder1988/tsnet-ohos/actions/workflows/ci.yml/badge.svg)](https://github.com/lifecoder1988/tsnet-ohos/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[简体中文](./README.zh-CN.md)
+[简体中文](README.zh-CN.md) | **English**
+
+**Embedded userspace Tailscale (`tsnet`) for HarmonyOS NEXT (OpenHarmony) — zero system VPN privileges, zero Go compiler patches.**
+
+`tsnet-ohos` lets any HarmonyOS NEXT Stage-model app join a [Tailscale](https://tailscale.com) or [Headscale](https://github.com/juanfont/headscale) tailnet directly inside the application process using WireGuard + gVisor netstack, exposing authenticated loopback **HTTP CONNECT** and **SOCKS5** proxies bound strictly to `127.0.0.1` with per-launch random credentials and realms.
 
 ---
 
-## Why tsnet-ohos?
+## Why `tsnet-ohos`?
 
-Running upstream Go `tailscale.com/tsnet` inside a real HarmonyOS NEXT application hits four distinct platform roadblocks. **tsnet-ohos** solves all four cleanly using upstream Go and the official OpenHarmony NDK:
+Running stock Go + `tailscale.com/tsnet` on HarmonyOS NEXT hits four subtle OS/sandbox walls. `tsnet-ohos` solves all four cleanly without modifying the Go toolchain:
 
-| # | HarmonyOS NEXT Failure | Root Cause | How `tsnet-ohos` Solves It |
-|---|---|---|---|
-| 1 | `Error relocating libtsnet_ohos.so: initial-exec TLS resolves to dynamic definition` | Go's `GOOS=linux -buildmode=c-shared` emits `R_AARCH64_TLS_TPREL64` / `R_X86_64_TPOFF64`, which HarmonyOS `ld-musl` rejects on `dlopen`. | Compiles with `GOOS=android -tags ohos,netgo` + a tiny `liblog.a` bridge forwarding Go panic logs to HarmonyOS `OH_LOG_Print` (`libhilog_ndk.z.so`), plus `-Wl,-soname,libtsnet_ohos.so`. Automated `llvm-readelf` gate verifies **zero** `TLS_TPREL`/`TPOFF` relocations. |
-| 2 | `x509: certificate signed by unknown authority` | HarmonyOS SELinux denies `opendir("/etc/ssl/certs")` (`EACCES`), while shipping its 125-root bundle at `/etc/ssl/certs/cacert.pem` (not in Go's `root_linux.go` list). | `ohoscompat.LoadSystemCerts()` reads `/etc/ssl/certs/cacert.pem` directly, sets `SSL_CERT_FILE`, and registers `x509.SetFallbackRoots(pool)`. |
-| 3 | `tsnet.Up: route ip+net: netlinkrib: permission denied` | HarmonyOS SELinux denies `NETLINK_ROUTE` (`RTM_GETLINK`) to app UIDs, breaking `net.Interfaces()` and `netmon.New()`. | `ohoscompat.RegisterNetmonFallback()` registers an official `tailscale.com/net/netmon.RegisterInterfaceGetter` that discovers outbound IPv4/IPv6 source addresses via the kernel UDP routing table (zero packets sent). |
-| 4 | App sandbox write failures & background socket reclaim | `GOOS=android` defaults `os.TempDir()` to `/data/local/tmp` (inaccessible in HarmonyOS sandboxes), and mobile OSes can reclaim loopback listeners while suspended. | `ohoscompat.PrepareSandboxEnv()` points `TMPDIR`/`HOME`/`XDG_*` into `context.filesDir`, and `engine.Engine` automatically rebinds dead loopback listeners on `Resume()` / `NotifyNetworkChange()`. |
+| HarmonyOS NEXT Constraint | Root Cause | How `tsnet-ohos` Solves It |
+| --- | --- | --- |
+| `ld-musl` rejects Go `c-shared` `.so` | `GOOS=linux -buildmode=c-shared` emits initial-exec TLS (`R_AARCH64_TLS_TPREL64` / `R_X86_64_TPOFF64`) | Cross-compile with `GOOS=android -tags ohos,netgo,ts_omit_*`, linker version script (`tsnet_*` only), private HiLog bridge (`liblog.a`), and automated `llvm-readelf` ELF gates |
+| TLS `x509: unknown authority` | HarmonyOS SELinux denies `opendir("/etc/ssl/certs")` to app UIDs | `ohoscompat.LoadSystemCerts` loads `/etc/ssl/certs/cacert.pem` directly via `x509.SetFallbackRoots` (idempotent `sync.Once`) |
+| `netlinkrib: permission denied` | SELinux blocks `NETLINK_ROUTE` sockets; `GOOS=android` defaults `netmon` polling to 10m | `ohoscompat.RegisterNetmonFallback` discovers outbound IPs via zero-packet kernel UDP route probes, and `NotifyNetworkChange()` injects live `netmon.InjectEvent()` |
+| `/data/local/tmp` & suspend socket reclaim | App sandboxes cannot write to `/data/local/tmp`, and suspended sockets can be reclaimed or squatted | `PrepareSandboxEnv` scopes temp/cache dirs inside validated `stateDir`; `Pause()` tears down loopback sockets; `Resume()` rebinds with freshly rotated 192-bit credentials & random HTTP realm |
 
 ---
 
 ## Architecture
 
-```
-HarmonyOS NEXT App Process (No VpnExtensionAbility / No System VPN Conflict)
-├── ArkUI / ArkTS (@tsnet/ohos HAR)
-│   ├── TsnetClient          (Async lifecycle & state subscription)
-│   └── HarmonyAppProxy      (connection.setAppHttpProxy + NetConnection observer)
-├── C++ N-API Worker Bridge  (libtsnet_ohos_napi.so, napi_create_async_work)
-└── Go Native Core           (libtsnet_ohos.so, arm64-v8a & x86_64)
-    ├── ohoscompat           (CA roots, netmon UDP fallback, sandbox env)
-    ├── engine               (Authenticated loopback HTTP CONNECT + SOCKS5 proxies)
-    └── tailscale.com/tsnet  (Userspace WireGuard + gVisor + MagicDNS + DERP/P2P)
+```text
+HarmonyOS NEXT App (ArkTS / Stage Model, API 12+)
+ ├── @kit.NetworkKit (http.createHttp) / @kit.ArkWeb (Web)
+ ├── @tsnet/ohos HAR
+ │    ├── TsnetClient        (Serialized lifecycle, paused state, grace period, error codes)
+ │    ├── HarmonyAppProxy    (setAppHttpProxy + safe ArkWeb auth + NetConnection observer)
+ │    └── NativeTsnetBridge  (Typed wrapper over pure C11 N-API)
+ └── libtsnet_ohos_napi.so   (Pure C11 N-API: detached bounded workers + TSFN, zero libc++_shared.so)
+      └── libtsnet_ohos.so   (Go c-shared, ts_omit_* stripped, version-scripted tsnet_* ABI)
+           ├── go/capi       (Generation-serialized dispatcher + panic recovery + HiLog redaction)
+           ├── go/engine     (tsnet node, authenticated HTTP CONNECT & SOCKS5, anti-SSRF dialer)
+           └── go/ohoscompat (Reusable HarmonyOS CA, netmon, DNS & sandbox compatibility layer)
 ```
 
 ### Key Features
 
-- **Zero System VPN Conflict**: Runs entirely in userspace inside your app process and routes app traffic through an authenticated `127.0.0.1:<ephemeral-port>` HTTP CONNECT proxy (via `connection.setAppHttpProxy`) and/or SOCKS5 proxy (RFC 1928 + RFC 1929).
-- **Per-Launch Random Credentials**: Loopback HTTP & SOCKS5 proxies enforce constant-time Basic/RFC 1929 authentication with a 192-bit random password generated on each launch.
-- **Tailscale Cloud & Headscale Ready**: Supports `controlUrl`, reusable/ephemeral auth keys, `tailnet_only` split-tunneling (`*.ts.net`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, plus custom `routeSuffixes` / `routeOverrides`), or `all_traffic` routing.
-- **Non-Blocking ArkTS API**: Every Go call executes on a C++ N-API async worker thread so the ArkUI main thread never blocks.
-- **Real Hardware Verified**: Tested on physical HarmonyOS NEXT (`arm64-v8a`) over both Wi-Fi and 5G cellular with direct WireGuard P2P connectivity.
+- **Zero System VPN Permission**: Only requires `ohos.permission.INTERNET` and `ohos.permission.GET_NETWORK_INFO` (declared in `@tsnet/ohos` HAR). Coexists seamlessly with system VPNs.
+- **Lean & Hardened Native Binaries**: Pure C11 N-API bridge (no `libc++_shared.so`, no leaked `_Unwind_*` or host `DT_RUNPATH`), `ts_omit_logtail` + desktop/server feature stripping (no telemetry to `log.tailscale.com`), Full RELRO/NX/stack-protector, and mobile `GOMEMLIMIT`/`GOGC` tuning.
+- **Defense-in-Depth Local Proxy**: Loopback-only `127.0.0.1:0`, 192-bit random password & random HTTP `realm` rotated on resume, constant-time auth comparison, post-DNS loopback/SSRF dial blocking, RFC 9110 hop-by-hop stripping, and bounded concurrent tunnels with graceful shutdown.
+- **Deterministic Split Routing**: `tailnet_only` (routes `*.ts.net`, active MagicDNS suffix, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `routeCidrs`, `routeSuffixes`, longest-suffix `routeOverrides`) or `all_traffic`.
+- **Headscale & Custom CA Ready**: `controlUrl` (HTTPS enforced by default) + `customRootCaPem` + `authUrl` surfacing for interactive login flows.
+
+---
+
+## Compatibility & Known Limitations
+
+| Protocol / Capability | Status | Notes |
+| --- | --- | --- |
+| `@kit.NetworkKit` (`http.createHttp`) | Supported | Pass `usingProxy: proxy.toHttpProxy() ?? true` |
+| `@kit.ArkWeb` (`Web` HTTPS/H5) | Supported | Use `proxy.handleArkWebHttpAuth()` + `isBlockedLoopbackUrl()` |
+| `wss://` WebSocket over CONNECT | Partial | Requires client proxy-auth support |
+| `ws://` plain WebSocket / UDP / QUIC / HTTP3 | Unsupported | HTTP/SOCKS5 proxies are TCP CONNECT only (no SOCKS5 UDP ASSOCIATE yet) |
+| Native `TCPSocket` / `UDPSocket` / C++ SDKs | Manual | Not affected by `setAppHttpProxy`; must connect via the local SOCKS5/HTTP CONNECT endpoint |
+| Subnet Router CIDRs | Supported | Configure `routeCidrs` in `TsnetStartOptions` |
+| Exit Node (`all_traffic`) | Not yet | `all_traffic` dials through `tsnet` without configuring an Exit Node |
+| `x86_64` OpenHarmony Emulator | Experimental | `GOOS=android` amd64 TLS slot assumptions differ from musl; verify on target emulator, `arm64-v8a` is primary |
 
 ---
 
 ## Repository Layout
 
-```
+```text
 tsnet-ohos/
 ├── go/
-│   ├── ohoscompat/          # Reusable HarmonyOS Go runtime compatibility package
-│   ├── engine/              # Embedded tsnet engine + HTTP CONNECT + SOCKS5 proxies
-│   └── capi/                # C-shared ABI (libtsnet_ohos.so)
+│   ├── ohoscompat/     # Standalone HarmonyOS CA, netmon, DNS & sandbox compatibility package
+│   ├── engine/         # Embedded tsnet engine, routing, HTTP CONNECT & SOCKS5 proxies
+│   └── capi/           # Generation-serialized dispatcher, CGO ABI, HiLog bridge & export map
+├── harmony/
+│   ├── library/        # @tsnet/ohos HAR (ArkTS SDK + pure C11 N-API + Hypium unit tests)
+│   └── entry/          # Minimal HarmonyOS NEXT Demo HAP
 ├── scripts/
-│   ├── build-ohos.ps1       # Windows cross-build (arm64-v8a + x86_64) + ELF checks
-│   ├── build-ohos.sh        # macOS / Linux cross-build + ELF checks
-│   ├── verify.ps1           # Full Go + Native + Hypium + HAR/HAP verification
-│   └── verify.sh            # macOS / Linux equivalent
-└── harmony/
-    ├── library/             # @tsnet/ohos HAR (ArkTS + C++ N-API + Go .so)
-    └── entry/               # Minimal runnable HarmonyOS Demo App
+│   ├── build-ohos.ps1  # Windows cross-compilation + ELF relocation/SONAME gate
+│   ├── build-ohos.sh   # macOS/Linux cross-compilation + ELF gate
+│   ├── verify.ps1      # Full Windows verification (Go + NDK + Hypium + Release HAR/ELF checks)
+│   └── verify.sh       # Full macOS/Linux verification
+├── SECURITY.md
+└── THIRD_PARTY_LICENSES.md
 ```
 
 ---
@@ -67,100 +91,116 @@ tsnet-ohos/
 
 ### Prerequisites
 
-- **Go** 1.24+ (tested with Go 1.27)
-- **DevEco Studio** (or HarmonyOS Command Line Tools) with OpenHarmony native NDK (`clang`, `llvm-ar`, `llvm-readelf`, `ohpm`, `hvigorw`)
+1. **Go 1.27+** (or Go 1.24+ with `GOTOOLCHAIN=auto`; `tailscale.com v1.106.4` requires Go `1.27.4`)
+2. **DevEco Studio** or **HarmonyOS Command Line Tools** (OpenHarmony NDK + `ohpm` + `hvigorw`; HAR compatible with HarmonyOS `5.0.0(12)`+)
 
-### 1. Build Native Libraries & Verify Everything
+### 1. Build & Verify Everything
 
-On **Windows (PowerShell)**:
+**Windows (PowerShell):**
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 ```
 
-On **macOS / Linux**:
+**macOS / Linux:**
+
 ```sh
-export DEVECO_SDK_HOME="/Applications/DevEco-Studio.app/Contents/sdk"
 ./scripts/verify.sh
 ```
 
-This builds `harmony/library/libs/{arm64-v8a,x86_64}/libtsnet_ohos.so`, verifies zero `initial-exec TLS` relocations, runs all Go & Hypium unit tests, builds the release `@tsnet/ohos` HAR, and builds the Demo HAP.
+Outputs:
+- `harmony/library/libs/{arm64-v8a,x86_64}/libtsnet_ohos.so`
+- `harmony/library/build/default/outputs/default/library.har` (Release `@tsnet/ohos` HAR, verified unmangled `Index.d.ets`, pure C11 without `libc++_shared.so`, clean `arm64-v8a` packaging)
+- `harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`
 
-### 2. Use `@tsnet/ohos` in Your HarmonyOS App
-
-Add `@tsnet/ohos` to your `oh-package.json5` and request `ohos.permission.INTERNET` + `ohos.permission.GET_NETWORK_INFO` in `module.json5`:
+### 2. Integrate `@tsnet/ohos` into Your HarmonyOS App
 
 ```ts
 import { common } from '@kit.AbilityKit';
 import { HarmonyAppProxy, NativeTsnetBridge, TsnetClient } from '@tsnet/ohos';
 
-const proxy = new HarmonyAppProxy();
-const tsnet = new TsnetClient(new NativeTsnetBridge(), proxy);
+export async function startTailnet(context: common.UIAbilityContext): Promise<void> {
+  const appCtx = context.getApplicationContext();
+  const proxy = new HarmonyAppProxy();
+  const tsnet = new TsnetClient(new NativeTsnetBridge(), proxy);
 
-// Automatically recover listeners & refresh route on Wi-Fi <-> 5G changes
-proxy.startNetworkObserver(() => {
-  tsnet.notifyNetworkChange().catch(() => {});
-});
+  // Recover tunnel immediately on Wi-Fi <-> 5G transitions via netmon.InjectEvent()
+  proxy.startNetworkObserver(() => {
+    tsnet.notifyNetworkChange().catch(() => {});
+  });
 
-const status = await tsnet.start({
-  stateDir: context.filesDir + '/tsnet',
-  hostname: 'my-harmony-app',
-  authKey: 'tskey-auth-...', // Tailscale or Headscale auth key
-  // controlUrl: 'https://headscale.example.com', // optional for Headscale
-  routeMode: 'tailnet_only',
-  routeSuffixes: ['.internal.example.com'],
-});
+  const status = await tsnet.start({
+    stateDir: appCtx.filesDir + '/tsnet',
+    hostname: 'my-harmony-app',
+    authKey: 'tskey-auth-...',
+    // controlUrl: 'https://headscale.example.com',
+    // routeCidrs: ['10.20.0.0/16'],
+    routeMode: 'tailnet_only',
+  });
 
-console.info('Connected! Tailnet IP:', status.tailnetIp);
-console.info('HTTP proxy:', status.httpProxyAddr, 'SOCKS5 proxy:', status.socks5ProxyAddr);
+  console.info(`Connected: ${status.tailnetIp}, HTTP proxy: ${status.httpProxyAddr}`);
+}
 ```
 
-### 3. Using with `http.createHttp()` and `ArkWeb`
+### 3. Using with `http.createHttp()` and `ArkWeb` (Secure Auth Pattern)
 
-- **`@kit.NetworkKit` (`http.createHttp`)**: Pass `usingProxy: proxy.toHttpProxy() ?? false` in `HttpRequestOptions`.
-- **`@kit.ArkWeb` (`Web`)**: `HarmonyAppProxy` calls `connection.setAppHttpProxy(...)` automatically. Add `.onHttpAuthRequest(...)` to answer `407 Proxy Authentication Required` cleanly:
+- **`@kit.NetworkKit` (`http.createHttp`)**: Pass `usingProxy: proxy.toHttpProxy() ?? true` so disconnected requests fall back to the OS proxy rather than disabling it.
+- **`@kit.ArkWeb` (`Web`)**: Always use `proxy.handleArkWebHttpAuth(...)` (which enforces **both** `host` **and** the per-launch random `realm`) and block web content from loading loopback URLs via `onLoadIntercept`:
 
 ```ts
 Web({ src: 'https://my-service.tailnet.ts.net/', controller: this.controller })
+  .onLoadIntercept((event) => {
+    const url = event?.data?.getRequestUrl() ?? '';
+    return proxy.isBlockedLoopbackUrl(url);
+  })
   .onHttpAuthRequest((event) => {
-    const ep = proxy.currentEndpoint();
-    if (event && ep && (event.host === '127.0.0.1' || event.realm === 'tsnet-ohos')) {
-      return event.handler.confirm(ep.username, ep.password);
+    if (!event) {
+      return false;
     }
-    return false;
+    return proxy.handleArkWebHttpAuth(
+      event.host,
+      event.realm,
+      (u: string, p: string) => event.handler.confirm(u, p),
+    );
   })
 ```
 
 ### 4. Lifecycle Integration (`UIAbility`)
 
-Hook `EntryAbility.onForeground()` / `onBackground()` / `onDestroy()` to pause `tsnet` when backgrounded and automatically rebind any reclaimed loopback sockets on resume:
+Use a background grace period (`schedulePause(20000)`) so short app switches (e.g. copying an auth key or browser OAuth) do not tear down live WireGuard tunnels, and always clean up the network observer in `async onDestroy()`:
 
 ```ts
-onForeground(): void { tsnet.resume().catch(() => {}); }
-onBackground(): void { tsnet.pause().catch(() => {}); }
-onDestroy(): void { tsnet.stop().catch(() => {}); }
+onForeground(): void {
+  tsnet.cancelScheduledPause();
+  tsnet.resume().catch(() => {});
+}
+onBackground(): void {
+  tsnet.schedulePause(20000);
+}
+async onDestroy(): Promise<void> {
+  proxy.stopNetworkObserver();
+  await tsnet.stop().catch(() => {});
+}
 ```
 
 ---
 
 ## Using `go/ohoscompat` Standalone
 
-If you are building your own Go c-shared library for HarmonyOS NEXT (even without `@tsnet/ohos`), you can import `ohoscompat` directly:
+If you are building your own Go `c-shared` library for HarmonyOS NEXT (even without `@tsnet/ohos`), import `ohoscompat` directly (release tags follow Go nested module convention `go/vX.Y.Z`):
 
 ```go
 import "github.com/lifecoder1988/tsnet-ohos/go/ohoscompat"
 
 func init() {
-    ohoscompat.Init()
+    ohoscompat.Init() // Safe to call multiple times: loads cacert.pem & registers netmon fallback
 }
 ```
 
 ---
 
-## Security Notes
+## Security & License
 
-- Never hardcode long-lived or reusable Tailscale Auth Keys into a shipped client binary. For multi-user apps, mint **single-use, short-lived, tagged** (`tag:...`) auth keys on your backend after authenticating the user.
-- Loopback proxies bind strictly to `127.0.0.1` and require per-launch random credentials.
-
-## License
-
-MIT License — see [LICENSE](./LICENSE). Tailscale `tsnet` is licensed under BSD-3-Clause by Tailscale Inc.
+- See [SECURITY.md](SECURITY.md) for threat model details and private vulnerability reporting.
+- `tsnet-ohos` is licensed under the [MIT License](LICENSE).
+- Binary redistributions include upstream Tailscale (BSD-3-Clause), gVisor (Apache-2.0), WireGuard-Go (MIT), and Go stdlib notices — see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

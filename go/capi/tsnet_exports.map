@@ -1,0 +1,14 @@
+{
+  global:
+    tsnet_start;
+    tsnet_status;
+    tsnet_notify_network_change;
+    tsnet_pause;
+    tsnet_resume;
+    tsnet_clear_state;
+    tsnet_clear_state_dir;
+    tsnet_stop;
+    tsnet_free_string;
+  local:
+    *;
+};

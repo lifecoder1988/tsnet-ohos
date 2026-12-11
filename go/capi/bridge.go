@@ -5,167 +5,108 @@ package main
 
 /*
 #include <stdlib.h>
+
+extern void ohos_hilog_write_private(int level, const char* tag, const char* msg);
 */
 import "C"
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
-	"sync"
-	"time"
+	"fmt"
+	"runtime"
+	"runtime/debug"
 	"unsafe"
 
-	"github.com/lifecoder1988/tsnet-ohos/go/engine"
 	"github.com/lifecoder1988/tsnet-ohos/go/ohoscompat"
 )
 
+const mobileMemoryLimitBytes = 64 << 20 // 64 MiB soft GC target for mobile sandboxes
+
+var defaultController *controller
+
 func init() {
-	ohoscompat.Init()
-}
-
-var (
-	mu     sync.Mutex
-	active *engine.Engine
-)
-
-type envelope struct {
-	OK    bool            `json:"ok"`
-	Data  json.RawMessage `json:"data,omitempty"`
-	Error string          `json:"error,omitempty"`
-}
-
-func respond(data any, err error) *C.char {
-	var env envelope
-	if err != nil {
-		env.Error = err.Error()
-	} else {
-		env.OK = true
-		if data != nil {
-			raw, mErr := json.Marshal(data)
-			if mErr != nil {
-				env.OK = false
-				env.Error = mErr.Error()
-			} else {
-				env.Data = raw
-			}
-		}
+	// Keep dlopen() initialization instant on the ArkTS UI thread:
+	// defer /etc/ssl/certs/cacert.pem file I/O to the first Start() call on
+	// the native background worker thread, and tune Go's GC/CPU footprint for mobile.
+	if runtime.NumCPU() > 2 {
+		runtime.GOMAXPROCS(2)
 	}
-	b, _ := json.Marshal(env)
-	return C.CString(string(b))
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(mobileMemoryLimitBytes)
+
+	defaultController = newController(ohoscompat.Init, hilogPrintf)
 }
 
-func currentEngine() (*engine.Engine, error) {
-	mu.Lock()
-	defer mu.Unlock()
-	if active == nil {
-		return nil, errors.New("tsnet engine not started")
+func hilogPrintf(format string, args ...any) {
+	msg := redactSensitiveText(fmt.Sprintf(format, args...))
+	cTag := C.CString("TsnetOhos")
+	cMsg := C.CString(msg)
+	C.ohos_hilog_write_private(4, cTag, cMsg)
+	C.free(unsafe.Pointer(cTag))
+	C.free(unsafe.Pointer(cMsg))
+}
+
+func toCString(s string) *C.char {
+	return C.CString(s)
+}
+
+func recoverCBridge(op string, ret **C.char) {
+	if r := recover(); r != nil {
+		hilogPrintf("recovered panic in %s: %v", op, r)
+		*ret = toCString(marshalEnvelope(nil, errCodeInternalPanic, fmt.Errorf("%s panicked: %v", op, r)))
 	}
-	return active, nil
 }
 
 //export tsnet_start
-func tsnet_start(cfgJSON *C.char) *C.char {
-	var cfg engine.Config
-	if err := json.Unmarshal([]byte(C.GoString(cfgJSON)), &cfg); err != nil {
-		return respond(nil, err)
+func tsnet_start(cfgJSON *C.char) (ret *C.char) {
+	defer recoverCBridge("tsnet_start", &ret)
+	if cfgJSON == nil {
+		return toCString(marshalEnvelope(nil, errCodeInvalidArgument, fmt.Errorf("cfgJSON is null")))
 	}
-	if err := ohoscompat.PrepareSandboxEnv(cfg.StateDir); err != nil {
-		return respond(nil, err)
-	}
-
-	eng, err := engine.New(cfg)
-	if err != nil {
-		return respond(nil, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), engine.DefaultStartTimeout)
-	defer cancel()
-
-	snap, err := eng.Start(ctx)
-	if err != nil {
-		_ = eng.Close()
-		return respond(nil, err)
-	}
-
-	mu.Lock()
-	old := active
-	active = eng
-	mu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
-	return respond(snap, nil)
+	return toCString(defaultController.Start(C.GoString(cfgJSON)))
 }
 
 //export tsnet_status
-func tsnet_status() *C.char {
-	eng, err := currentEngine()
-	if err != nil {
-		return respond(engine.StatusSnapshot{State: engine.StateStopped}, nil)
-	}
-	return respond(eng.Status(), nil)
+func tsnet_status() (ret *C.char) {
+	defer recoverCBridge("tsnet_status", &ret)
+	return toCString(defaultController.Status())
 }
 
 //export tsnet_notify_network_change
-func tsnet_notify_network_change() *C.char {
-	eng, err := currentEngine()
-	if err != nil {
-		return respond(nil, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return respond(eng.NotifyNetworkChange(ctx), nil)
+func tsnet_notify_network_change() (ret *C.char) {
+	defer recoverCBridge("tsnet_notify_network_change", &ret)
+	return toCString(defaultController.NotifyNetworkChange())
 }
 
 //export tsnet_pause
-func tsnet_pause() *C.char {
-	eng, err := currentEngine()
-	if err != nil {
-		return respond(engine.StatusSnapshot{State: engine.StateStopped}, nil)
-	}
-	return respond(eng.Pause(), nil)
+func tsnet_pause() (ret *C.char) {
+	defer recoverCBridge("tsnet_pause", &ret)
+	return toCString(defaultController.Pause())
 }
 
 //export tsnet_resume
-func tsnet_resume() *C.char {
-	eng, err := currentEngine()
-	if err != nil {
-		return respond(nil, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	return respond(eng.Resume(ctx), nil)
+func tsnet_resume() (ret *C.char) {
+	defer recoverCBridge("tsnet_resume", &ret)
+	return toCString(defaultController.Resume())
 }
 
 //export tsnet_clear_state
-func tsnet_clear_state() *C.char {
-	eng, err := currentEngine()
-	if err != nil {
-		return respond(nil, err)
+func tsnet_clear_state() (ret *C.char) {
+	defer recoverCBridge("tsnet_clear_state", &ret)
+	return toCString(defaultController.ClearState(""))
+}
+
+//export tsnet_clear_state_dir
+func tsnet_clear_state_dir(stateDir *C.char) (ret *C.char) {
+	defer recoverCBridge("tsnet_clear_state_dir", &ret)
+	dir := ""
+	if stateDir != nil {
+		dir = C.GoString(stateDir)
 	}
-	if err := eng.ClearState(); err != nil {
-		return respond(nil, err)
-	}
-	return respond(eng.Status(), nil)
+	return toCString(defaultController.ClearState(dir))
 }
 
 //export tsnet_stop
-func tsnet_stop() *C.char {
-	mu.Lock()
-	eng := active
-	active = nil
-	mu.Unlock()
-	if eng != nil {
-		if err := eng.Close(); err != nil {
-			return respond(nil, err)
-		}
-	}
-	return respond(engine.StatusSnapshot{State: engine.StateStopped}, nil)
+func tsnet_stop() (ret *C.char) {
+	defer recoverCBridge("tsnet_stop", &ret)
+	return toCString(defaultController.Stop())
 }
-
-//export tsnet_free_string
-func tsnet_free_string(ptr *C.char) {
-	C.free(unsafe.Pointer(ptr))
-}
-
-func main() {}

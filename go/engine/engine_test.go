@@ -5,28 +5,50 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type fakeNode struct {
-	mu       sync.Mutex
-	dialed   []string
-	targetLn string
-	closed   bool
+	mu           sync.Mutex
+	dialed       []string
+	targetLn     string
+	closed       bool
+	notifyCount  atomic.Int32
+	startBlockCh chan struct{}
+	startErr     error
+	magicSuffix  string
 }
 
-func (f *fakeNode) Start(_ context.Context) (NodeInfo, error) {
+func (f *fakeNode) Start(ctx context.Context) (NodeInfo, error) {
+	if f.startBlockCh != nil {
+		select {
+		case <-f.startBlockCh:
+		case <-ctx.Done():
+			return NodeInfo{}, ctx.Err()
+		}
+	}
+	if f.startErr != nil {
+		return NodeInfo{}, f.startErr
+	}
+	suffix := f.magicSuffix
+	if suffix == "" {
+		suffix = "example.ts.net"
+	}
 	return NodeInfo{
 		TailnetIPs:     []string{"100.64.0.42", "fd7a:115c:a1e0::42"},
-		MagicDNSSuffix: "example.ts.net",
+		MagicDNSSuffix: suffix,
 	}, nil
 }
 
@@ -40,10 +62,18 @@ func (f *fakeNode) Dial(ctx context.Context, network, addr string) (net.Conn, er
 }
 
 func (f *fakeNode) Info() NodeInfo {
+	suffix := f.magicSuffix
+	if suffix == "" {
+		suffix = "example.ts.net"
+	}
 	return NodeInfo{
 		TailnetIPs:     []string{"100.64.0.42", "fd7a:115c:a1e0::42"},
-		MagicDNSSuffix: "example.ts.net",
+		MagicDNSSuffix: suffix,
 	}
+}
+
+func (f *fakeNode) NotifyNetworkChange() {
+	f.notifyCount.Add(1)
 }
 
 func (f *fakeNode) Close() error {
@@ -53,11 +83,16 @@ func (f *fakeNode) Close() error {
 	return nil
 }
 
-func TestConfigResolveRoute(t *testing.T) {
+func TestConfigValidationAndDeterministicRouting(t *testing.T) {
 	cfg, err := (Config{
-		StateDir:       t.TempDir(),
-		RouteSuffixes:  []string{".corp.internal"},
-		RouteOverrides: map[string]string{"app.example.com": "100.64.0.10:443"},
+		StateDir:      t.TempDir(),
+		ControlURL:    "https://headscale.example.com",
+		RouteSuffixes: []string{".corp.internal"},
+		RouteCIDRs:    []string{"10.20.0.0/16"},
+		RouteOverrides: map[string]string{
+			"example.com":     "100.64.0.1:443",
+			"app.example.com": "100.64.0.10:443",
+		},
 	}).normalized()
 	if err != nil {
 		t.Fatal(err)
@@ -65,29 +100,58 @@ func TestConfigResolveRoute(t *testing.T) {
 
 	cases := []struct {
 		target   string
+		suffix   string
 		tailnet  bool
 		dialAddr string
 	}{
-		{"nas.example.ts.net:443", true, "nas.example.ts.net:443"},
-		{"100.100.100.100:80", true, "100.100.100.100:80"},
-		{"[fd7a:115c:a1e0::1]:443", true, "[fd7a:115c:a1e0::1]:443"},
-		{"git.corp.internal:443", true, "git.corp.internal:443"},
-		{"app.example.com:443", true, "100.64.0.10:443"},
-		{"sub.app.example.com:443", true, "100.64.0.10:443"},
-		{"example.org:443", false, "example.org:443"},
-		{"192.168.1.1:80", false, "192.168.1.1:80"},
+		{"nas.example.ts.net:443", "", true, "nas.example.ts.net:443"},
+		{"nas.headscale.corp:443", "headscale.corp", true, "nas.headscale.corp:443"},
+		{"100.100.100.100:80", "", true, "100.100.100.100:80"},
+		{"[fd7a:115c:a1e0::1]:443", "", true, "[fd7a:115c:a1e0::1]:443"},
+		{"[fd7a:115c:a1e0::1]", "", true, "[fd7a:115c:a1e0::1]"},
+		{"10.20.3.4:5432", "", true, "10.20.3.4:5432"},
+		{"git.corp.internal:443", "", true, "git.corp.internal:443"},
+		// Deterministic longest-suffix override must always win over parent domain.
+		{"app.example.com:443", "", true, "100.64.0.10:443"},
+		{"sub.app.example.com:443", "", true, "100.64.0.10:443"},
+		{"other.example.com:443", "", true, "100.64.0.1:443"},
+		{"example.org:443", "", false, "example.org:443"},
+		{"192.168.1.1:80", "", false, "192.168.1.1:80"},
 	}
 
 	for _, tc := range cases {
-		useTailnet, dialAddr := cfg.ResolveRoute(tc.target)
+		useTailnet, dialAddr := cfg.ResolveRouteWithSuffix(tc.target, tc.suffix)
 		if useTailnet != tc.tailnet || dialAddr != tc.dialAddr {
-			t.Errorf("ResolveRoute(%q) = (%v, %q), want (%v, %q)", tc.target, useTailnet, dialAddr, tc.tailnet, tc.dialAddr)
+			t.Errorf("ResolveRouteWithSuffix(%q, %q) = (%v, %q), want (%v, %q)", tc.target, tc.suffix, useTailnet, dialAddr, tc.tailnet, tc.dialAddr)
 		}
+	}
+
+	// Reject insecure http:// controlUrl unless explicitly opted in.
+	if _, err := (Config{StateDir: t.TempDir(), ControlURL: "http://insecure.local"}).normalized(); err == nil {
+		t.Fatalf("expected error for insecure http:// controlUrl")
+	}
+	if _, err := (Config{StateDir: t.TempDir(), ControlURL: "http://insecure.local", AllowInsecureControlURL: true}).normalized(); err != nil {
+		t.Fatalf("expected allowInsecureControlUrl=true to allow http://, got: %v", err)
+	}
+	// Reject invalid route override without port.
+	if _, err := (Config{StateDir: t.TempDir(), RouteOverrides: map[string]string{"a.com": "100.64.0.1"}}).normalized(); err == nil {
+		t.Fatalf("expected error for route override missing port")
+	}
+	// Reject relative or traversal stateDir.
+	if _, err := (Config{StateDir: "relative/state"}).normalized(); err == nil {
+		t.Fatalf("expected error for relative stateDir")
+	}
+	if _, err := (Config{StateDir: t.TempDir() + "/../escape"}).normalized(); err == nil {
+		t.Fatalf("expected error for path traversal stateDir")
 	}
 }
 
-func TestEngineConnectAndSocks5ProxiesAndRecovery(t *testing.T) {
+func TestEngineConnectAndSocks5ProxiesRecoveryAndRotation(t *testing.T) {
+	var seenProxyAuth string
+	var seenCustomHop string
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenProxyAuth = r.Header.Get("Proxy-Authorization")
+		seenCustomHop = r.Header.Get("X-Custom-Hop")
 		_, _ = w.Write([]byte("hello-from-tailnet"))
 	}))
 	t.Cleanup(backend.Close)
@@ -113,11 +177,11 @@ func TestEngineConnectAndSocks5ProxiesAndRecovery(t *testing.T) {
 	if snap.State != StateConnected || snap.TailnetIP != "100.64.0.42" {
 		t.Fatalf("unexpected start snapshot: %+v", snap)
 	}
-	if snap.HTTPProxyAddr == "" || snap.SOCKS5ProxyAddr == "" {
-		t.Fatalf("expected both HTTP and SOCKS5 proxy addresses: %+v", snap)
+	if snap.HTTPProxyAddr == "" || snap.SOCKS5ProxyAddr == "" || !strings.HasPrefix(snap.ProxyRealm, "tsnet-") {
+		t.Fatalf("expected HTTP/SOCKS5 proxy addresses and random realm: %+v", snap)
 	}
 
-	// Unauthenticated HTTP CONNECT must return 407.
+	// Unauthenticated HTTP CONNECT must return 407 with our random realm.
 	rawConn, err := net.DialTimeout("tcp", snap.HTTPProxyAddr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -128,8 +192,11 @@ func TestEngineConnectAndSocks5ProxiesAndRecovery(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("expected 407 for unauthenticated CONNECT, got %v (err=%v)", resp, err)
 	}
+	if !strings.Contains(resp.Header.Get("Proxy-Authenticate"), snap.ProxyRealm) {
+		t.Fatalf("expected random realm %q in Proxy-Authenticate, got %q", snap.ProxyRealm, resp.Header.Get("Proxy-Authenticate"))
+	}
 
-	// Authenticated HTTP proxy request routes through fakeNode to backend.
+	// Authenticated HTTP proxy request strips Proxy-Authorization and Connection hop-by-hop headers.
 	proxyURL := &url.URL{
 		Scheme: "http",
 		User:   url.UserPassword(snap.ProxyUsername, snap.ProxyPassword),
@@ -139,7 +206,10 @@ func TestEngineConnectAndSocks5ProxiesAndRecovery(t *testing.T) {
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
 		Timeout:   5 * time.Second,
 	}
-	res, err := hc.Get("http://demo.example.ts.net/ping")
+	reqHTTP, _ := http.NewRequest(http.MethodGet, "http://demo.example.ts.net/ping", nil)
+	reqHTTP.Header.Set("Connection", "X-Custom-Hop")
+	reqHTTP.Header.Set("X-Custom-Hop", "should-be-stripped")
+	res, err := hc.Do(reqHTTP)
 	if err != nil {
 		t.Fatalf("proxied HTTP GET failed: %v", err)
 	}
@@ -147,6 +217,21 @@ func TestEngineConnectAndSocks5ProxiesAndRecovery(t *testing.T) {
 	_ = res.Body.Close()
 	if string(body) != "hello-from-tailnet" {
 		t.Fatalf("unexpected proxied body: %q", string(body))
+	}
+	if seenProxyAuth != "" || seenCustomHop != "" {
+		t.Fatalf("expected Proxy-Authorization and hop-by-hop headers stripped, got auth=%q hop=%q", seenProxyAuth, seenCustomHop)
+	}
+
+	// Self-loopback dial to own proxy port must be blocked (anti-SSRF / anti-recursion).
+	if _, err := eng.Dial(context.Background(), "tcp", snap.HTTPProxyAddr); err == nil {
+		t.Fatalf("expected recursive dial to own HTTP proxy to be rejected")
+	}
+
+	// Online NotifyNetworkChange must invoke node.NotifyNetworkChange() immediately.
+	beforeNotify := node.notifyCount.Load()
+	_ = eng.NotifyNetworkChange(context.Background())
+	if node.notifyCount.Load() <= beforeNotify {
+		t.Fatalf("expected NotifyNetworkChange to invoke node.NotifyNetworkChange() when connected")
 	}
 
 	// Authenticated SOCKS5 CONNECT routes through fakeNode to backend.
@@ -190,14 +275,24 @@ func TestEngineConnectAndSocks5ProxiesAndRecovery(t *testing.T) {
 		t.Fatalf("unexpected socks5 body: %q", string(sBody))
 	}
 
-	// Simulate OS reclaiming loopback socket in background and verify Resume rebinds it.
-	eng.mu.Lock()
-	_ = eng.httpLn.Close()
-	eng.mu.Unlock()
+	// Pause must transition to StatePaused, tear down loopback listeners, and reject Dial.
+	paused := eng.Pause()
+	if paused.State != StatePaused || paused.HTTPProxyAddr != "" || paused.SOCKS5ProxyAddr != "" {
+		t.Fatalf("expected StatePaused with closed proxies, got: %+v", paused)
+	}
+	if _, err := eng.Dial(context.Background(), "tcp", "demo.example.ts.net:80"); !errors.Is(err, ErrEnginePaused) {
+		t.Fatalf("expected ErrEnginePaused when dialing while paused, got: %v", err)
+	}
+
+	// Resume must rebind proxies with freshly rotated password and realm.
 	resumed := eng.Resume(context.Background())
 	if resumed.State != StateConnected || resumed.HTTPProxyAddr == "" {
 		t.Fatalf("Resume did not recover listener: %+v", resumed)
 	}
+	if resumed.ProxyPassword == snap.ProxyPassword || resumed.ProxyRealm == snap.ProxyRealm {
+		t.Fatalf("expected ProxyPassword and ProxyRealm to rotate across Pause/Resume")
+	}
+
 	rawAuth := base64.StdEncoding.EncodeToString([]byte(resumed.ProxyUsername + ":" + resumed.ProxyPassword))
 	c2, err := net.DialTimeout("tcp", resumed.HTTPProxyAddr, 2*time.Second)
 	if err != nil {
@@ -209,4 +304,87 @@ func TestEngineConnectAndSocks5ProxiesAndRecovery(t *testing.T) {
 	if err != nil || r2.StatusCode != http.StatusOK {
 		t.Fatalf("recovered CONNECT failed: %v (err=%v)", r2, err)
 	}
+}
+
+func TestEngineSingleFlightIsolationAndPauseCancel(t *testing.T) {
+	blockCh := make(chan struct{})
+	var starts atomic.Int32
+	eng, err := New(Config{
+		StateDir: t.TempDir(),
+		Hostname: "race-test",
+		NodeFactory: func(NodeOptions) (Node, error) {
+			starts.Add(1)
+			return &fakeNode{startBlockCh: blockCh}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	// First caller cancels after 30ms; second caller must still succeed when start completes!
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelShort()
+
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, e := eng.Start(shortCtx)
+		errCh1 <- e
+	}()
+	time.Sleep(10 * time.Millisecond)
+	go func() {
+		_, e := eng.Start(context.Background())
+		errCh2 <- e
+	}()
+
+	if err1 := <-errCh1; !errors.Is(err1, context.DeadlineExceeded) {
+		t.Fatalf("expected first short-deadline caller to time out, got %v", err1)
+	}
+	close(blockCh)
+	if err2 := <-errCh2; err2 != nil {
+		t.Fatalf("expected second caller to succeed despite first caller cancelling, got %v", err2)
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("expected single-flight factory invocation count 1, got %d", starts.Load())
+	}
+}
+
+func TestEngineClearStateWaitsForStartupAndCleansDirs(t *testing.T) {
+	dir := t.TempDir()
+	tsnetSub := filepath.Join(dir, "tsnet")
+	if err := os.MkdirAll(tsnetSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tsnetSub, "tailscaled.state"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	blockCh := make(chan struct{})
+	eng, err := New(Config{
+		StateDir: dir,
+		Hostname: "clear-test",
+		NodeFactory: func(NodeOptions) (Node, error) {
+			return &fakeNode{startBlockCh: blockCh}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+
+	startDone := make(chan error, 1)
+	go func() {
+		_, e := eng.Start(context.Background())
+		startDone <- e
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	if err := eng.ClearState(); err != nil {
+		t.Fatalf("ClearState failed: %v", err)
+	}
+	if _, statErr := os.Stat(tsnetSub); !os.IsNotExist(statErr) {
+		t.Fatalf("expected tsnet state dir removed, statErr=%v", statErr)
+	}
+	<-startDone
 }

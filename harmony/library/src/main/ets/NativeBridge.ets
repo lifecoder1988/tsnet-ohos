@@ -1,32 +1,44 @@
 import tsnetNapi from 'libtsnet_ohos_napi.so';
-import { TsnetNativeBridge } from './TsnetTypes';
+import { formatTsnetError, TsnetError, TsnetErrorCode, TsnetNativeBridge } from './TsnetTypes';
+
+function wrapNativePromise(promise: Promise<string>): Promise<string> {
+  return promise.catch((err: Object) => {
+    if (err instanceof TsnetError) {
+      throw err;
+    }
+    throw new TsnetError(formatTsnetError(err), TsnetErrorCode.NATIVE_FAILURE);
+  });
+}
 
 export class NativeTsnetBridge implements TsnetNativeBridge {
   start(configJson: string): Promise<string> {
-    return tsnetNapi.start(configJson);
+    return wrapNativePromise(tsnetNapi.start(configJson));
   }
 
   status(): Promise<string> {
-    return tsnetNapi.status();
+    return wrapNativePromise(tsnetNapi.status());
   }
 
   notifyNetworkChange(): Promise<string> {
-    return tsnetNapi.notifyNetworkChange();
+    return wrapNativePromise(tsnetNapi.notifyNetworkChange());
   }
 
   pause(): Promise<string> {
-    return tsnetNapi.pause();
+    return wrapNativePromise(tsnetNapi.pause());
   }
 
   resume(): Promise<string> {
-    return tsnetNapi.resume();
+    return wrapNativePromise(tsnetNapi.resume());
   }
 
-  clearState(): Promise<string> {
-    return tsnetNapi.clearState();
+  clearState(stateDir?: string): Promise<string> {
+    if (stateDir !== undefined && stateDir.trim().length > 0) {
+      return wrapNativePromise(tsnetNapi.clearState(stateDir.trim()));
+    }
+    return wrapNativePromise(tsnetNapi.clearState());
   }
 
   stop(): Promise<string> {
-    return tsnetNapi.stop();
+    return wrapNativePromise(tsnetNapi.stop());
   }
 }

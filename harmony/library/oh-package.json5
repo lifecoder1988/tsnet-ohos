@@ -1,10 +1,13 @@
 {
   name: '@tsnet/ohos',
-  version: '0.1.0',
+  version: '0.2.0',
   description: 'Embedded Tailscale (tsnet) userspace WireGuard tunnel for HarmonyOS NEXT without system VPN privileges.',
   main: 'Index.ets',
   author: 'tsnet-ohos contributors',
   license: 'MIT',
+  keywords: ['tailscale', 'tsnet', 'wireguard', 'harmonyos', 'openharmony', 'proxy', 'zero-trust'],
+  repository: 'https://github.com/lifecoder1988/tsnet-ohos',
+  homepage: 'https://github.com/lifecoder1988/tsnet-ohos',
   dependencies: {
     'libtsnet_ohos_napi.so': 'file:./src/main/cpp/types/libtsnet_ohos_napi',
   },
